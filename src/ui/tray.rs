@@ -431,9 +431,10 @@ fn show_context_menu(state: &mut TrayState) {
         if st.active_profile.as_deref() == Some(name.as_str()) {
             flags |= MF_CHECKED;
         }
+        let title = window::chinese_profile_title(name);
         let label = match hk.as_deref().filter(|s| !s.is_empty()) {
-            Some(k) => format!("{name}\t{k}"),
-            None => name.clone(),
+            Some(k) => format!("{title}\t{k}"),
+            None => title,
         };
         append_item(menu.0, flags, ID_PROFILE_BASE + idx, &label);
     }
@@ -449,7 +450,7 @@ fn show_context_menu(state: &mut TrayState) {
     );
     append_item(menu.0, rem_flags, ID_REMOVE_VIRTUAL, "移除虚拟显示器 (-1)");
     append_item(menu.0, MF_STRING, ID_RESTORE_DESKTOP, "恢复纯物理桌面");
-    append_item(menu.0, MF_STRING, ID_SAVE_LAYOUT, "保存当前布局为「saved」");
+    append_item(menu.0, MF_STRING, ID_SAVE_LAYOUT, "保存当前布局为「我的布局」");
 
     append_sep(menu.0);
     append_item(menu.0, MF_STRING, ID_OPEN_CONFIG, "打开配置文件 (profiles.json)");
@@ -502,7 +503,7 @@ fn show_context_menu(state: &mut TrayState) {
         ID_ADD_VIRTUAL => spawn_action(state, "添加虚拟显示器".into(), |b| b.add_virtual()),
         ID_REMOVE_VIRTUAL => spawn_action(state, "移除虚拟显示器".into(), |b| b.remove_virtual()),
         ID_RESTORE_DESKTOP => spawn_action(state, "恢复物理桌面".into(), |b| b.restore_desktop()),
-        ID_SAVE_LAYOUT => spawn_action(state, "保存当前布局".into(), |b| b.save_current_profile("saved")),
+        ID_SAVE_LAYOUT => spawn_action(state, "保存当前布局".into(), |b| b.save_current_profile("我的布局")),
         ID_OPEN_CONFIG => open_shell_path(&cfg_path),
         ID_OPEN_LOG => open_shell_path(&state.log_path),
         ID_RELOAD_CONFIG => spawn_action(state, "重载配置".into(), |b| b.reload_config()),
@@ -548,7 +549,10 @@ fn show_status_dialog(state: &TrayState) {
         st.driver_status,
         st.driver_version.as_deref().unwrap_or("无"),
         svc,
-        st.active_profile.as_deref().unwrap_or("（自定义）"),
+        st.active_profile
+            .as_deref()
+            .map(window::chinese_profile_title)
+            .unwrap_or_else(|| "（自定义）".into()),
         st.virtual_count,
         st.max_displays,
         st.pings,
@@ -592,7 +596,11 @@ fn append_sep(menu: HMENU) {
 
 fn build_nid(state: &TrayState) -> NOTIFYICONDATAW {
     let st = state.backend.status();
-    let prof = st.active_profile.as_deref().unwrap_or("自定义");
+    let prof = st
+        .active_profile
+        .as_deref()
+        .map(window::chinese_profile_title)
+        .unwrap_or_else(|| "自定义".into());
     let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
     nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = state.hwnd;
