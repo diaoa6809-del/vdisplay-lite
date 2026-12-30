@@ -56,25 +56,15 @@ const CF_UNICODETEXT: u32 = 13;
 const BASE_CLIENT_W: i32 = 840;
 const BASE_CLIENT_H: i32 = 640;
 
-/// Compute proportional UI scale factor (`eff_scale`) and effective DPI (`eff_dpi`) for any
-/// window size `(cw, ch)` so resizing and fullscreen scale fonts, icons, cards, and layout
-/// together proportionally without tiny text or empty dead margins.
-fn compute_ui_scale(cw: i32, ch: i32, base_dpi: i32) -> (f32, i32) {
-    let dpi_scale = base_dpi as f32 / 96.0;
-    let base_w = BASE_CLIENT_W as f32 * dpi_scale;
-    let base_h = BASE_CLIENT_H as f32 * dpi_scale;
-    let zoom = (cw as f32 / base_w).min(ch as f32 / base_h).clamp(1.0, 1.85);
-    let eff_scale = dpi_scale * zoom;
-    let eff_dpi = (base_dpi as f32 * zoom).round() as i32;
-    (eff_scale, eff_dpi)
-}
-
-/// Compute the full-bleed content area `(cx, cy, cw, ch)` in scaled logical units.
-fn content_rail(lw: f32, lh: f32) -> (f32, f32, f32, f32) {
-    let cw = (lw - 40.0).max(800.0);
-    let cx = 20.0;
-    let ch = (lh - 130.0).max(510.0);
-    let cy = 72.0;
+/// Compute a responsive, 1x-density centered content container `(cx, cy, cw, ch)` for the
+/// current logical window size `(lw, lh)`. Keeps all fonts, icons, buttons, and padding at
+/// true 1x physical size while fluidly expanding the layout up to `max_w` / `max_h`.
+fn content_rail(lw: f32, lh: f32, max_w: f32, max_h: f32) -> (f32, f32, f32, f32) {
+    let cw = (lw - 40.0).min(max_w).max(800.0);
+    let cx = ((lw - cw) * 0.5).max(20.0);
+    let avail_h = (lh - 130.0).max(510.0);
+    let ch = avail_h.min(max_h);
+    let cy = 72.0 + ((avail_h - ch) * 0.22).max(0.0);
     (cx, cy, cw, ch)
 }
 
@@ -271,8 +261,6 @@ struct GuiState {
     busy: Arc<AtomicBool>,
     log_path: PathBuf,
     dpi: i32,
-    eff_dpi: i32,
-    eff_scale: f32,
     fonts: Fonts,
     edits: EditControls,
 
@@ -318,7 +306,7 @@ impl GuiState {
         self.notice_kind = NoticeKind::Neutral;
     }
 
-    /// Rebuild fonts when window zoom changes and reposition all native Win32 child `EDIT` controls.
+    /// Reposition all native Win32 child `EDIT` controls to match current responsive layout (1x DPI).
     fn layout_edits(&mut self) {
         let mut cr: RECT = unsafe { mem::zeroed() };
         unsafe { GetClientRect(self.hwnd, &mut cr) };
@@ -327,47 +315,23 @@ impl GuiState {
         if cw_px <= 0 || ch_px <= 0 {
             return;
         }
-        let (scale, new_eff_dpi) = compute_ui_scale(cw_px, ch_px, self.dpi);
-        self.eff_scale = scale;
-        if new_eff_dpi != self.eff_dpi {
-            self.eff_dpi = new_eff_dpi;
-            self.fonts = Fonts {
-                brand: make_font(new_eff_dpi, "Microsoft YaHei UI", 15, FW_BOLD),
-                section: make_font(new_eff_dpi, "Microsoft YaHei UI", 14, FW_SEMIBOLD),
-                body: make_font(new_eff_dpi, "Microsoft YaHei UI", 13, FW_NORMAL),
-                body_bold: make_font(new_eff_dpi, "Microsoft YaHei UI", 13, FW_SEMIBOLD),
-                small: make_font(new_eff_dpi, "Microsoft YaHei UI", 12, FW_NORMAL),
-                mono: make_font(new_eff_dpi, "Cascadia Mono", 11, FW_NORMAL),
-                mono_bold: make_font(new_eff_dpi, "Cascadia Mono", 12, FW_SEMIBOLD),
-                edit_bg: unsafe { CreateSolidBrush(LIGHT.surface_2.to_colorref()) },
-            };
-            unsafe {
-                SendMessageW(self.edits.save_name, WM_SETFONT, self.fonts.body as WPARAM, 1);
-                SendMessageW(self.edits.prof_desc, WM_SETFONT, self.fonts.body as WPARAM, 1);
-                SendMessageW(self.edits.ed_w, WM_SETFONT, self.fonts.mono_bold as WPARAM, 1);
-                SendMessageW(self.edits.ed_h, WM_SETFONT, self.fonts.mono_bold as WPARAM, 1);
-                SendMessageW(self.edits.live_w, WM_SETFONT, self.fonts.mono_bold as WPARAM, 1);
-                SendMessageW(self.edits.live_h, WM_SETFONT, self.fonts.mono_bold as WPARAM, 1);
-            }
-        }
-
+        let scale = self.dpi as f32 / 96.0;
         let lw = (cw_px as f32 / scale).max(BASE_CLIENT_W as f32);
         let lh = (ch_px as f32 / scale).max(BASE_CLIENT_H as f32);
         let si = |v: f32| (v * scale).round() as i32;
 
-        let (cx, cy, cw, ch) = content_rail(lw, lh);
-
         // Tab 0 bottom-right action card (`save_name` inside 266px right card)
-        let right_x = cx + cw - 266.0;
-        let bottom_row_y = cy + ch - 276.0;
+        let (ws_cx, ws_cy, ws_cw, ws_ch) = content_rail(lw, lh, 1360.0, 790.0);
+        let right_x = ws_cx + ws_cw - 266.0;
+        let bottom_row_y = ws_cy + ws_ch - 276.0;
         let save_x = right_x + 24.0;
         let save_y = bottom_row_y + 185.0;
 
-        // Tab 1 Preset Editor & Tab 0 Live Tuner share the unified rail `(cx, cy, cw, ch)`
-        let ed_y = cy + ((ch - 510.0) * 0.35).max(0.0);
-        let ed_ox = cx - 20.0;
-        let ed_oy = ed_y - 72.0;
-        let desc_w = (cw - 558.0).max(226.0);
+        // Tab 1 Preset Editor & Tab 0 Live Tuner (max 1120px wide, 510px tall)
+        let (ed_cx, ed_cy, ed_cw, _) = content_rail(lw, lh, 1120.0, 510.0);
+        let ed_ox = ed_cx - 20.0;
+        let ed_oy = ed_cy - 72.0;
+        let desc_w = (ed_cw - 558.0).max(226.0);
 
         unsafe {
             MoveWindow(self.edits.save_name, si(save_x), si(save_y), si(142.0), si(20.0), 1);
@@ -677,8 +641,6 @@ pub fn create_main_window(
         busy,
         log_path,
         dpi,
-        eff_dpi: dpi,
-        eff_scale: dpi as f32 / 96.0,
         fonts,
         edits,
         status: init_status,
@@ -937,7 +899,7 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             unsafe { GetClientRect(hwnd, &mut cr) };
             let cw = cr.right - cr.left;
             let ch = cr.bottom - cr.top;
-            let scale = state.eff_scale;
+            let scale = state.dpi as f32 / 96.0;
 
             // 8-direction border resize when not maximized
             if unsafe { IsZoomed(hwnd) } == 0 {
@@ -1016,6 +978,8 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as f32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            // Pointer interaction never triggers keyboard focus rings (:focus-visible behavior)
+            state.focus = FocusZone::None;
             state.pressed = hit_test(state, x, y);
             unsafe {
                 SetFocus(hwnd);
@@ -1169,7 +1133,6 @@ fn on_click(state: &mut GuiState, hit: HitId) {
             }
             state.reset_notice();
             state.sync_edit_visibility();
-            state.focus = FocusZone::Tabs;
         }
         HitId::WinMinimize => unsafe {
             ShowWindow(state.hwnd, SW_MINIMIZE);
@@ -1187,7 +1150,6 @@ fn on_click(state: &mut GuiState, hit: HitId) {
         HitId::ProfileCard(idx) => {
             let already = state.profiles.selected == idx;
             state.profiles.select(idx);
-            state.focus = FocusZone::Profiles;
             if already {
                 on_click(state, HitId::ApplyProfile);
             }
@@ -1565,7 +1527,7 @@ fn paint_gui(state: &mut GuiState) {
 
     state.hit_rects.clear();
     let theme = &LIGHT;
-    let scale = state.eff_scale;
+    let scale = state.dpi as f32 / 96.0;
     let lw = (cw as f32 / scale).max(BASE_CLIENT_W as f32);
     let lh = (ch as f32 / scale).max(BASE_CLIENT_H as f32);
     let s = |v: f32| v * scale;
@@ -1675,11 +1637,11 @@ fn paint_gui(state: &mut GuiState) {
 // ---------------------------------------------------------------- Tab 0: 场景工作台
 
 fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
-    let scale = state.eff_scale;
+    let scale = state.dpi as f32 / 96.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
 
-    let (cx, cy, cw, ch) = content_rail(lw, lh);
+    let (cx, cy, cw, ch) = content_rail(lw, lh, 1360.0, 790.0);
     let bottom_row_h = 276.0;
     let bottom_row_y = cy + ch - bottom_row_h;
     let hero_h = (bottom_row_y - 14.0 - cy).max(220.0);
@@ -1729,7 +1691,7 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
         &state.displays,
         hover_disp,
         &state.fonts,
-        state.eff_dpi,
+        state.dpi,
         theme,
     );
     for (idx, rect) in canvas_hits {
@@ -1838,11 +1800,10 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
 // ---------------------------------------------------------------- Live Virtual Display Tuner (Tab 0 Overlay)
 
 fn paint_live_display_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
-    let scale = state.eff_scale;
-    let (cx, cy, cw, ch) = content_rail(lw, lh);
-    let ed_y = cy + ((ch - 510.0) * 0.35).max(0.0);
+    let scale = state.dpi as f32 / 96.0;
+    let (cx, cy, cw, _) = content_rail(lw, lh, 1120.0, 510.0);
     let ox = cx - 20.0;
-    let oy = ed_y - 72.0;
+    let oy = cy - 72.0;
     let ew = cw - 800.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x + ox), s(y + oy), s(w), s(h));
@@ -1977,11 +1938,10 @@ fn paint_live_display_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32,
 // ---------------------------------------------------------------- Tab 1: 预设参数编辑 (Dedicated Top-Level Visual Editor)
 
 fn paint_tab_preset_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
-    let scale = state.eff_scale;
-    let (cx, cy, cw, ch) = content_rail(lw, lh);
-    let ed_y = cy + ((ch - 510.0) * 0.35).max(0.0);
+    let scale = state.dpi as f32 / 96.0;
+    let (cx, cy, cw, _) = content_rail(lw, lh, 1120.0, 510.0);
     let ox = cx - 20.0;
-    let oy = ed_y - 72.0;
+    let oy = cy - 72.0;
     let ew = cw - 800.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x + ox), s(y + oy), s(w), s(h));
@@ -2326,12 +2286,12 @@ fn draw_topology_canvas(
 // ---------------------------------------------------------------- Tab 2: 后台服务与串流
 
 fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
-    let scale = state.eff_scale;
+    let scale = state.dpi as f32 / 96.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
 
-    let (cx, cy, cw, ch) = content_rail(lw, lh);
-    let top_y = cy + ((ch - 510.0) * 0.35).max(0.0);
+    let (cx, cy, cw, _) = content_rail(lw, lh, 1200.0, 510.0);
+    let top_y = cy;
     let half_w = (cw - 14.0) * 0.5;
     let lower_y = top_y + 188.0;
     let lower_h = 322.0;
