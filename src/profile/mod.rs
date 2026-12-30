@@ -210,7 +210,7 @@ impl ProfileConfig {
         profiles.insert(
             "desktop".into(),
             Profile {
-                description: "Physical monitor(s) only, no virtual displays".into(),
+                description: "纯物理屏模式（关闭所有虚拟显示器）".into(),
                 hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::EnableAll, displays: Vec::new() },
                 virtual_displays: Vec::new(),
@@ -219,7 +219,7 @@ impl ProfileConfig {
         profiles.insert(
             "tablet-ext".into(),
             Profile {
-                description: "Extend desktop with one 1920x1080@60 virtual display on the right".into(),
+                description: "扩展副屏：右侧 1920x1080@60 125% 缩放".into(),
                 hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::Keep, displays: Vec::new() },
                 virtual_displays: vec![VirtualDisplaySpec {
@@ -236,7 +236,7 @@ impl ProfileConfig {
         profiles.insert(
             "debug-dual".into(),
             Profile {
-                description: "Multi-screen debug: 1080p portrait (left) + 2560x1440 150% (right)".into(),
+                description: "多屏调试：左 1080p 竖屏(90°) + 右 2560x1440 150%".into(),
                 hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::Keep, displays: Vec::new() },
                 virtual_displays: vec![
@@ -264,7 +264,7 @@ impl ProfileConfig {
         profiles.insert(
             "stream-only".into(),
             Profile {
-                description: "Single 1920x1080@60 virtual display for streaming, physical screens off".into(),
+                description: "串流专用：关闭物理屏，单虚拟屏 1920x1080@60 主屏".into(),
                 hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::DisableAll, displays: Vec::new() },
                 virtual_displays: vec![VirtualDisplaySpec {

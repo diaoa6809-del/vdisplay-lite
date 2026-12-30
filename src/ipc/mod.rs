@@ -37,8 +37,10 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 pub enum IpcRequest {
     Ping,
     Status,
+    ShowWindow,
     ApplyProfile { name: String },
     SaveProfile { name: String, description: Option<String> },
+    DeleteProfile { name: String },
     /// Set exact virtual display count (used by Session 1 Tray/CLI talking to Session 0 Service).
     SetVirtualCount { count: usize },
     /// Record active profile label in Session 0 Service after Session 1 applied topology.

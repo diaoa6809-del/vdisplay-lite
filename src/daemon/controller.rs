@@ -319,7 +319,7 @@ impl Controller {
         let desc = description.unwrap_or_else(|| {
             let act = displays.iter().filter(|d| d.active).count();
             let virt = displays.iter().filter(|d| d.active && d.is_parsec).count();
-            format!("Saved layout ({act} active, {virt} virtual)")
+            format!("已保存布局（{act} 块活动屏，其中 {virt} 块虚拟屏）")
         });
         let captured = profile::capture_profile(desc, &displays);
         captured.validate().map_err(|e| e.to_string())?;
@@ -327,7 +327,21 @@ impl Controller {
         self.config.active_profile = Some(name.to_string());
         self.active_profile = Some(name.to_string());
         profile::save_atomic(&self.config_path, &self.config).map_err(|e| e.to_string())?;
-        Ok(format!("saved profile '{name}'"))
+        Ok(format!("已保存场景预设「{name}」"))
+    }
+
+    pub fn delete_profile(&mut self, name: &str) -> Result<String, String> {
+        if self.config.profiles.remove(name).is_none() {
+            return Err(format!("未找到场景预设「{name}」"));
+        }
+        if self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
+        }
+        if self.config.active_profile.as_deref() == Some(name) {
+            self.config.active_profile = None;
+        }
+        profile::save_atomic(&self.config_path, &self.config).map_err(|e| e.to_string())?;
+        Ok(format!("已删除场景预设「{name}」"))
     }
 
     /// Ensure at least one physical monitor is active (anti-blackout safety before unplugging all virtuals).
@@ -352,6 +366,7 @@ impl Controller {
     pub fn handle_request(&mut self, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::Ping => IpcResponse::ok("pong"),
+            IpcRequest::ShowWindow => IpcResponse::ok("showing main window"),
             IpcRequest::Status => {
                 let st = self.status();
                 IpcResponse::with_status("ok", st)
@@ -390,7 +405,7 @@ impl Controller {
             }
             IpcRequest::SaveProfile { name, description } => {
                 if self.session0_only {
-                    IpcResponse::err("profile save must run in interactive desktop session")
+                    IpcResponse::err("保存布局需在交互式桌面会话中执行")
                 } else {
                     match self.save_current_profile(&name, description) {
                         Ok(m) => IpcResponse::ok(m),
@@ -398,6 +413,10 @@ impl Controller {
                     }
                 }
             }
+            IpcRequest::DeleteProfile { name } => match self.delete_profile(&name) {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
             IpcRequest::AddVirtual => match self.add_virtual() {
                 Ok(m) => IpcResponse::ok(m),
                 Err(e) => IpcResponse::err(e),

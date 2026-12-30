@@ -49,44 +49,47 @@ mod exit {
 }
 
 const HELP: &str = "\
-vdisplay-lite — Parsec VDD virtual display & multi-monitor profile manager
+vdisplay-lite — 轻量级 Parsec VDD 虚拟显示器与多屏场景管理器
 
-USAGE:
-    vdisplay-lite                          Start native system tray (default)
+用法:
+    vdisplay-lite                          启动原生中文 GUI 主界面 + 系统托盘（默认）
     vdisplay-lite --tray [--ping-ms MS] [--keep-console]
-    vdisplay-lite <COMMAND> [OPTIONS]
+                                           静默启动到系统托盘（适合开机自启）
+    vdisplay-lite <命令> [选项]
 
-COMMANDS:
-    tray                           Start native system tray + Named Pipe IPC server
-    status                         Driver health, version, active displays & daemon status
-    list [-a|--all]                List displays (active by default; -a includes inactive)
-    profile list                   List configured profiles (auto-creates profiles.json)
-    profile show <NAME>            Print a profile definition as JSON
-    profile save <NAME> [--desc D] Save current display layout into profiles.json
-    profile delete <NAME>          Delete a profile from profiles.json
-    profile init [--force]         Create (or reset with --force) default presets
-    profile apply <NAME> [OPTS]    Switch to profile (via running tray/daemon if present;
-                                   otherwise standalone: --confirm [S] --seconds S --standalone)
-    profile <NAME>                 Shorthand for 'profile apply <NAME>' (Sunshine/Moonlight hook)
-    add / remove / restore         Add/remove 1 virtual display or restore physical desktop (via IPC)
-    daemon reload | stop           Reload profiles/hotkeys or stop the running tray/daemon
+常用命令:
+    gui                            打开主界面（若已在运行则自动唤起到前台）
+    tray                           静默驻留系统托盘 + Named Pipe IPC 服务端
+    status                         查看驱动状态、版本、显示器、守护进程与服务状态
+    list [-a|--all]                列出显示器（默认活动屏；-a 包含未激活物理屏）
+    profile list                   列出所有场景预设（不存在时自动生成 profiles.json）
+    profile show <名称>            查看指定预设的 JSON 定义
+    profile save <名称> [--desc 说明]
+                                   将当前物理+虚拟多屏布局保存为预设
+    profile delete <名称>          删除指定预设
+    profile init [--force]         生成（或加 --force 重置）内置预设
+    profile apply <名称> [选项]    切换场景（托盘/服务运行时通过管道瞬时生效；
+                                   独立运行支持 --confirm [秒] --seconds 秒 --standalone）
+    profile <名称>                 profile apply <名称> 的简写（推荐用于 Sunshine/Moonlight 钩子）
+    add / remove / restore         通过管道快速 +1 / -1 虚拟屏或恢复纯物理桌面
+    daemon reload | stop           重载配置与热键 / 优雅退出常驻守护进程
     service status | install [--virtual N] [--start] | uninstall | start | stop
-                                   Manage optional Session 0 Windows Service (add --elevate for UAC)
-    custom-mode list | set <0-4> <W> <H> <HZ> | remove <0-4>
-                                   Manage HKLM\\SOFTWARE\\Parsec\\vdd custom modes (add --elevate)
-    autostart [on|off|status]      Toggle HKCU Run-at-logon entry
+                                   管理 Session 0 后台保活服务（加 --elevate 呼出 UAC）
+    custom-mode list | set <0-4> <宽> <高> <Hz> | remove <0-4>
+                                   管理 HKLM\\SOFTWARE\\Parsec\\vdd 自定义分辨率（加 --elevate）
+    autostart [on|off|status]      设置/查询开机自动启动（HKCU\\Run）
     hold [-n N] [--ping-ms MS] [--seconds S]
-                                   Standalone foreground hold for N virtual displays
+                                   独立前台模式：插入 N 块虚拟屏并保持心跳
     --service [--virtual N] [--ping-ms MS]
-                                   Internal entry point launched by Windows SCM
-    help                           Show this help
+                                   Windows 服务控制管理器 (SCM) 内部入口
+    help                           显示本帮助
 
-GLOBAL OPTIONS:
-    --config <PATH>                Override profiles.json path (default %APPDATA%\\vdisplay-lite\\profiles.json)
-    -v, --verbose                  Debug logging
-    -V, --version                  Print version
+全局选项:
+    --config <路径>                指定 profiles.json 路径（默认 %APPDATA%\\vdisplay-lite\\profiles.json）
+    -v, --verbose                  输出调试日志
+    -V, --version                  显示版本号
 
-EXIT CODES: 0 ok, 1 usage, 2 driver unavailable, 3 busy, 4 runtime error, 5 confirmation reverted";
+退出码: 0 正常, 1 参数错误, 2 驱动不可用, 3 已有实例运行, 4 运行错误, 5 确认超时已回滚";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,7 +105,7 @@ fn main() -> ExitCode {
             }
             "--config" => {
                 if i + 1 >= args.len() {
-                    return ExitCode::from(usage_error("--config requires a file path"));
+                    return ExitCode::from(usage_error("--config 需要指定配置文件路径"));
                 }
                 config_path = Some(PathBuf::from(args[i + 1].clone()));
                 args.drain(i..=i + 1);
@@ -112,11 +115,12 @@ fn main() -> ExitCode {
     }
 
     let cfg_path = config_path.unwrap_or_else(profile::default_config_path);
-    let cmd = args.first().map(String::as_str).unwrap_or("--tray");
+    let cmd = args.first().map(String::as_str).unwrap_or("--gui");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
 
     let code = match cmd {
-        "--tray" | "tray" => cmd_tray(rest, cfg_path),
+        "--gui" | "gui" => cmd_tray(rest, cfg_path, true),
+        "--tray" | "tray" => cmd_tray(rest, cfg_path, false),
         "--service" => cmd_run_service(rest, cfg_path),
         "status" => cmd_status(&cfg_path),
         "list" => cmd_list(rest),
@@ -140,7 +144,7 @@ fn main() -> ExitCode {
             println!("{HELP}");
             0
         }
-        other => usage_error(&format!("unknown command '{other}'")),
+        other => usage_error(&format!("未知命令 '{other}'")),
     };
     ExitCode::from(code)
 }
@@ -216,17 +220,17 @@ fn cmd_status(cfg_path: &PathBuf) -> u8 {
 
 // ---------------------------------------------------------------- tray / service / custom-mode / daemon / autostart
 
-fn cmd_tray(args: &[String], cfg_path: PathBuf) -> u8 {
+fn cmd_tray(args: &[String], cfg_path: PathBuf, show_gui: bool) -> u8 {
     let mut ping_ms = 100u32;
     let mut keep_console = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--ping-ms" => {
-                let Some(v) = args.get(i + 1) else { return usage_error("--ping-ms needs a value") };
+                let Some(v) = args.get(i + 1) else { return usage_error("--ping-ms 需要指定毫秒值") };
                 match v.parse::<u32>() {
                     Ok(n) if (20..=500).contains(&n) => ping_ms = n,
-                    _ => return usage_error("--ping-ms must be 20..=500"),
+                    _ => return usage_error("--ping-ms 必须在 20..=500 之间"),
                 }
                 i += 2;
             }
@@ -234,12 +238,25 @@ fn cmd_tray(args: &[String], cfg_path: PathBuf) -> u8 {
                 keep_console = true;
                 i += 1;
             }
-            other => return usage_error(&format!("unknown option '{other}' for tray")),
+            other => return usage_error(&format!("tray/gui 未知选项 '{other}'")),
         }
     }
 
-    let _tray_lock = match acquire_named_lock(TRAY_MUTEX, "another vdisplay-lite tray instance is already running") {
-        Ok(l) => l,
+    // If another tray instance is already running and the user opened GUI mode, bring the
+    // existing GUI window to the front cleanly without printing a busy error.
+    let _tray_lock = match try_acquire_named_lock(TRAY_MUTEX) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            if show_gui {
+                if let Ok(r) = ipc::send(&ipc::IpcRequest::ShowWindow, 1000) {
+                    if r.ok {
+                        return 0;
+                    }
+                }
+            }
+            eprintln!("error: vdisplay-lite 托盘实例已在运行");
+            return exit::BUSY;
+        }
         Err(c) => return c,
     };
 
@@ -259,7 +276,7 @@ fn cmd_tray(args: &[String], cfg_path: PathBuf) -> u8 {
         }
     };
 
-    match ui::tray::run(cfg_path, ping_ms, keep_console, service_running) {
+    match ui::tray::run(cfg_path, ping_ms, keep_console, service_running, show_gui) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1213,7 +1230,7 @@ fn acquire_controller_lock() -> Result<OwnedHandle, u8> {
     acquire_named_lock(CONTROLLER_MUTEX, "another vdisplay-lite controller is already running")
 }
 
-fn acquire_named_lock(mutex_name: &str, busy_msg: &str) -> Result<OwnedHandle, u8> {
+fn try_acquire_named_lock(mutex_name: &str) -> Result<Option<OwnedHandle>, u8> {
     let name = wide(mutex_name);
     let h = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
     let err = last_error();
@@ -1222,10 +1239,19 @@ fn acquire_named_lock(mutex_name: &str, busy_msg: &str) -> Result<OwnedHandle, u
         return Err(exit::RUNTIME);
     };
     if err == ERROR_ALREADY_EXISTS {
-        eprintln!("error: {busy_msg}");
-        return Err(exit::BUSY);
+        return Ok(None);
     }
-    Ok(h)
+    Ok(Some(h))
+}
+
+fn acquire_named_lock(mutex_name: &str, busy_msg: &str) -> Result<OwnedHandle, u8> {
+    match try_acquire_named_lock(mutex_name)? {
+        Some(h) => Ok(h),
+        None => {
+            eprintln!("error: {busy_msg}");
+            Err(exit::BUSY)
+        }
+    }
 }
 
 static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
