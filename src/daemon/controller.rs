@@ -271,13 +271,19 @@ impl Controller {
 
     pub fn add_virtual(&mut self) -> Result<String, String> {
         let cur = self.session.lock().unwrap().desired();
-        if cur == 0 {
+        if cur == 0 && !self.session0_only {
             self.pre_virtual_snapshot = TopologySnapshot::capture().ok();
         }
         let target = cur + 1;
         self.session.lock().unwrap().set_desired(target).map_err(|e| e.to_string())?;
         self.active_profile = None;
-        Ok(format!("已添加虚拟屏（当前 {target} 块）"))
+        if !self.session0_only {
+            if let Err(e) = profile::engine::activate_virtual_displays(target, Duration::from_secs(8)) {
+                log_warn!("virtual display plugged but auto-activation failed: {e}");
+                return Err(e);
+            }
+        }
+        Ok(format!("已添加并启用虚拟屏（当前 {target} 块）· 点击上方拓扑图中的虚拟屏可调参数"))
     }
 
     pub fn remove_virtual(&mut self) -> Result<String, String> {
@@ -285,12 +291,15 @@ impl Controller {
         if cur == 0 {
             return Ok("当前没有活动的虚拟显示器".into());
         }
-        if cur == 1 {
+        if cur == 1 && !self.session0_only {
             // Ensure at least one physical display is active before unplugging the last virtual display!
             self.ensure_physical_active();
         }
         let target = cur - 1;
         self.session.lock().unwrap().set_desired(target).map_err(|e| e.to_string())?;
+        if !self.session0_only {
+            profile::engine::wait_for_virtual_unplug(target, Duration::from_secs(3));
+        }
         if target == 0 {
             self.pre_virtual_snapshot = None;
             if self.config.profiles.contains_key("desktop") {

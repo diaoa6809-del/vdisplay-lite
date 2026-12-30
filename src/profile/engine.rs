@@ -286,6 +286,183 @@ pub fn apply_via_service(
     Ok(format!("applied profile '{name}' via service ({need_virt} virtual)"))
 }
 
+/// Wait until Windows CCD enumerates `expected_count` Parsec virtual displays, and if any
+/// of them remain inactive (e.g. previously disabled in Windows display memory), explicitly
+/// activate and place them to the right of the current desktop at 1920x1080@60.
+pub fn activate_virtual_displays(expected_count: usize, timeout: Duration) -> Result<usize, String> {
+    if expected_count == 0 {
+        return Ok(0);
+    }
+    let avail = wait_for_virtual_displays(expected_count, timeout).map_err(|e| e.to_string())?;
+    let mut virtuals: Vec<&DisplayInfo> = avail.iter().filter(|d| d.is_parsec && d.available).collect();
+    virtuals.sort_by_key(|d| (d.adapter.high, d.adapter.low, d.target_id));
+
+    let active_v = virtuals.iter().filter(|d| d.active).count();
+    if active_v >= expected_count {
+        return Ok(active_v);
+    }
+
+    // Build a layout preserving all currently active displays untouched, plus activating
+    // the newly plugged inactive virtual display(s) to the right.
+    let mut out: Vec<TargetLayout> = Vec::new();
+    let mut max_x: i32 = 0;
+    let mut anchor_y: i32 = 0;
+
+    for d in avail.iter().filter(|d| d.active) {
+        let (nw, nh) = d.native_size();
+        let (dw, _) = desktop_size(nw.max(640), nh.max(480), d.rotation);
+        if d.primary {
+            anchor_y = d.y;
+        }
+        max_x = max_x.max(d.x + dw as i32);
+        out.push(TargetLayout {
+            key: d.target_key(),
+            width: if nw > 0 { Some(nw) } else { None },
+            height: if nh > 0 { Some(nh) } else { None },
+            refresh_hz: if d.refresh_hz >= 1.0 { Some(d.refresh_hz.round() as u32) } else { None },
+            rotation: d.rotation,
+            dpi_scale: d.dpi_scale,
+            x: d.x,
+            y: d.y,
+            primary: d.primary,
+        });
+    }
+
+    let mut need_to_activate = expected_count.saturating_sub(active_v);
+    for d in virtuals.iter().filter(|d| !d.active) {
+        if need_to_activate == 0 {
+            break;
+        }
+        let (nw, nh) = d.native_size();
+        let (w, h) = if nw >= 640 && nh >= 480 { (nw, nh) } else { (1920, 1080) };
+        let hz = if d.refresh_hz >= 24.0 { Some(d.refresh_hz.round() as u32) } else { Some(60) };
+        let primary = out.is_empty();
+        out.push(TargetLayout {
+            key: d.target_key(),
+            width: Some(w),
+            height: Some(h),
+            refresh_hz: hz,
+            rotation: 0,
+            dpi_scale: None,
+            x: max_x,
+            y: anchor_y,
+            primary,
+        });
+        max_x += w as i32;
+        need_to_activate -= 1;
+    }
+
+    normalize_positions(&mut out);
+    apply_layout(&out).map_err(|e| format!("启用虚拟屏失败：{e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(list) = crate::topology::active_displays() {
+            let cnt = list.iter().filter(|d| d.is_parsec).count();
+            if cnt >= expected_count {
+                return Ok(cnt);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Ok(expected_count)
+}
+
+/// Wait briefly after unplugging a virtual display so CCD reflects the removal before GUI refresh.
+pub fn wait_for_virtual_unplug(expected_count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(list) = crate::topology::active_displays() {
+            let cnt = list.iter().filter(|d| d.is_parsec).count();
+            if cnt <= expected_count {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// Live-update one active display's resolution, Hz, rotation, DPI, placement, and primary flag
+/// without disturbing any other active display.
+pub fn update_live_display(key: TargetKey, spec: &super::VirtualDisplaySpec) -> Result<String, String> {
+    if spec.width < 320 || spec.height < 240 {
+        return Err("分辨率宽或高过小".into());
+    }
+    if !matches!(spec.rotation, 0 | 90 | 180 | 270) {
+        return Err("旋转角度必须为 0/90/180/270".into());
+    }
+    let active = crate::topology::active_displays().map_err(|e| format!("查询显示器失败：{e}"))?;
+    if !active.iter().any(|d| d.target_key() == key) {
+        return Err("未找到目标活动虚拟屏，可能已被移除".into());
+    }
+
+    let mut out: Vec<TargetLayout> = Vec::new();
+    let mut other_bounds: Option<(i32, i32, i32, i32)> = None;
+    let mut anchor: (i32, i32) = (0, 0);
+
+    for d in &active {
+        if d.target_key() == key {
+            continue;
+        }
+        let (nw, nh) = d.native_size();
+        let (dw, dh) = desktop_size(nw.max(640), nh.max(480), d.rotation);
+        if d.primary {
+            anchor = (d.x, d.y);
+        }
+        let (x2, y2) = (d.x + dw as i32, d.y + dh as i32);
+        other_bounds = Some(match other_bounds {
+            None => (d.x, x2, d.y, y2),
+            Some((mnx, mxx, mny, mxy)) => (mnx.min(d.x), mxx.max(x2), mny.min(d.y), mxy.max(y2)),
+        });
+        out.push(TargetLayout {
+            key: d.target_key(),
+            width: if nw > 0 { Some(nw) } else { None },
+            height: if nh > 0 { Some(nh) } else { None },
+            refresh_hz: if d.refresh_hz >= 1.0 { Some(d.refresh_hz.round() as u32) } else { None },
+            rotation: d.rotation,
+            dpi_scale: d.dpi_scale,
+            x: d.x,
+            y: d.y,
+            primary: if spec.primary { false } else { d.primary },
+        });
+    }
+
+    let (dw, dh) = desktop_size(spec.width, spec.height, spec.rotation);
+    let (x, y) = match spec.placement {
+        Placement::Absolute { x, y } => (x, y),
+        Placement::Relative { relative } => match other_bounds {
+            None => (0, 0),
+            Some((min_x, max_x, min_y, max_y)) => match relative {
+                RelativeEdge::Right => (max_x, anchor.1),
+                RelativeEdge::Left => (min_x - dw as i32, anchor.1),
+                RelativeEdge::Below => (anchor.0, max_y),
+                RelativeEdge::Above => (anchor.0, min_y - dh as i32),
+            },
+        },
+    };
+
+    out.push(TargetLayout {
+        key,
+        width: Some(spec.width),
+        height: Some(spec.height),
+        refresh_hz: spec.refresh_hz,
+        rotation: spec.rotation,
+        dpi_scale: spec.dpi_scale,
+        x,
+        y,
+        primary: spec.primary || out.is_empty(),
+    });
+
+    normalize_positions(&mut out);
+    apply_layout(&out).map_err(|e| format!("应用虚拟屏参数失败：{e}"))?;
+    Ok(format!(
+        "已更新虚拟屏：{}×{} @ {}Hz",
+        spec.width,
+        spec.height,
+        spec.refresh_hz.unwrap_or(60)
+    ))
+}
+
 /// Poll Windows CCD until at least `expected_virtual` Parsec monitors are enumerated and available.
 pub fn wait_for_virtual_displays(expected_virtual: usize, timeout: Duration) -> Result<Vec<DisplayInfo>, ProfileError> {
     let deadline = Instant::now() + timeout;

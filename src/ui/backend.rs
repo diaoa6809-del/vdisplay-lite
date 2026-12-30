@@ -69,10 +69,16 @@ impl ServiceClientState {
     }
 
     pub fn add_virtual(&mut self) -> Result<String, String> {
+        let cur = self.status().virtual_count;
+        if cur == 0 {
+            self.pre_virtual_snapshot = TopologySnapshot::capture().ok();
+        }
         let r = ipc::send(&IpcRequest::AddVirtual, 10_000).map_err(|e| e.to_string())?;
         if r.ok {
             self.active_profile = None;
-            Ok(r.message)
+            let target = cur + 1;
+            profile::engine::activate_virtual_displays(target, std::time::Duration::from_secs(8))?;
+            Ok(format!("已添加并启用虚拟屏（当前 {target} 块）· 点击上方拓扑图中的虚拟屏可调参数"))
         } else {
             Err(r.message)
         }
@@ -87,6 +93,8 @@ impl ServiceClientState {
         }
         let r = ipc::send(&IpcRequest::RemoveVirtual, 10_000).map_err(|e| e.to_string())?;
         if r.ok {
+            let target = cur.saturating_sub(1);
+            profile::engine::wait_for_virtual_unplug(target, std::time::Duration::from_secs(3));
             if cur <= 1 {
                 self.pre_virtual_snapshot = None;
             }
@@ -215,6 +223,10 @@ impl Backend {
             Backend::Embedded(c) => c.lock().unwrap().reload_config(),
             Backend::ServiceClient(s) => s.lock().unwrap().reload_config(),
         }
+    }
+
+    pub fn update_live_virtual(&self, key: topology::TargetKey, spec: profile::VirtualDisplaySpec) -> Result<String, String> {
+        profile::engine::update_live_display(key, &spec)
     }
 
     pub fn on_power_resume(&self) {
