@@ -29,3 +29,14 @@ compile_commands.json
 # Local runtime config / logs
 *.log
 config.local.json
+
+# Environment variables & sensitive keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+secrets.json
+credentials.json
