@@ -197,10 +197,10 @@ struct LiveDisplayEditorState {
 
 const ED_HOTKEYS: [(&str, Option<&str>); 5] = [
     ("无", None),
-    ("Alt+1", Some("Ctrl+Alt+1")),
-    ("Alt+2", Some("Ctrl+Alt+2")),
-    ("Alt+3", Some("Ctrl+Alt+3")),
-    ("Alt+4", Some("Ctrl+Alt+4")),
+    ("Ctrl+Alt+1", Some("Ctrl+Alt+1")),
+    ("Ctrl+Alt+2", Some("Ctrl+Alt+2")),
+    ("Ctrl+Alt+3", Some("Ctrl+Alt+3")),
+    ("Ctrl+Alt+4", Some("Ctrl+Alt+4")),
 ];
 
 const ED_RES_PRESETS: [(&str, u32, u32); 4] = [
@@ -567,7 +567,7 @@ pub fn create_main_window(
     let edits = EditControls {
         save_name: mk_edit("我的布局", false, 578, 491, 142, 20, IDC_EDT_SAVE_NAME, fonts.body),
         // Tab 1 Preset Editor inputs
-        prof_desc: mk_edit("", false, 116, 145, 308, 20, IDC_EDT_PROF_DESC, fonts.body),
+        prof_desc: mk_edit("", false, 112, 145, 226, 20, IDC_EDT_PROF_DESC, fonts.body),
         ed_w: mk_edit("1920", true, 512, 305, 58, 19, IDC_EDT_ED_W, fonts.mono_bold),
         ed_h: mk_edit("1080", true, 601, 305, 58, 19, IDC_EDT_ED_H, fonts.mono_bold),
         // Live Virtual Display Tuner inputs (Tab 0 overlay)
@@ -1185,6 +1185,11 @@ fn on_click(state: &mut GuiState, hit: HitId) {
             state.pull_editor_edits();
             if let (Some(ed), Some(&(_, hk))) = (state.editor.as_mut(), ED_HOTKEYS.get(i)) {
                 ed.draft.hotkey = hk.map(String::from);
+            }
+            if let Some(&(_, Some(hk))) = ED_HOTKEYS.get(i) {
+                state.set_notice(format!("已绑定全局快捷键 {hk}（点击右下角「保存修改」后生效）"), NoticeKind::Neutral);
+            } else {
+                state.set_notice("已清除该预设的全局快捷键（点击右下角「保存修改」后生效）", NoticeKind::Neutral);
             }
         }
         HitId::EdPhysMode(i) => {
@@ -1847,18 +1852,22 @@ fn paint_tab_preset_editor(state: &mut GuiState, c: &Canvas, theme: &Theme) {
     let active_v = ed.draft.virtual_displays.get(sel_v).cloned();
     let sw_primary_on = ed.sw_primary.on;
 
-    // Row 1: Description + Global Hotkey pills
-    c.draw_text("场景描述", r(36.0, 142.0, 70.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let desc_fr = r(108.0, 138.0, 324.0, 32.0);
+    // Row 1: Description + Global Hotkey pills (full key names so there's zero ambiguity)
+    c.draw_text("场景描述", r(36.0, 142.0, 66.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let desc_fr = r(104.0, 138.0, 242.0, 32.0);
     c.fill_rounded(desc_fr, s(8.0), theme.surface_2);
     c.stroke_rounded(desc_fr, s(8.0), 1.0, theme.line_2);
 
-    c.draw_text("快捷键", r(448.0, 142.0, 56.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("全局快捷键", r(356.0, 142.0, 74.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let hk_widths = [34.0, 78.0, 78.0, 78.0, 78.0];
+    let mut hkx = 434.0;
     for (i, &(label, val)) in ED_HOTKEYS.iter().enumerate() {
-        let pr = r(508.0 + i as f32 * 60.0, 139.0, 55.0, 30.0);
+        let hw = hk_widths[i];
+        let pr = r(hkx, 139.0, hw, 30.0);
         let selected = hotkey.as_deref() == val;
         draw_button(c, pr, label, None, if selected { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdHotkey(i)), state.pressed == Some(HitId::EdHotkey(i)), false, false, state.fonts.small, scale, theme);
         state.hit_rects.push((HitId::EdHotkey(i), pr));
+        hkx += hw + 6.0;
     }
 
     // Row 2: Physical Display Policy
