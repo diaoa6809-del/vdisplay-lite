@@ -329,6 +329,8 @@ pub enum Icon {
     Power,
     Edit,
     Back,
+    Maximize,
+    Restore,
 }
 
 pub fn draw_icon(c: &Canvas, icon: Icon, cx: f32, cy: f32, size: f32, stroke: f32, color: Argb) {
@@ -437,6 +439,16 @@ pub fn draw_icon(c: &Canvas, icon: Icon, cx: f32, cy: f32, size: f32, stroke: f3
             c.draw_line(x(19.0), y(12.0), x(5.5), y(12.0), stroke, color);
             c.draw_line(x(11.0), y(6.5), x(5.5), y(12.0), stroke, color);
             c.draw_line(x(11.0), y(17.5), x(5.5), y(12.0), stroke, color);
+        }
+        Icon::Maximize => {
+            c.stroke_rounded(Rect::new(x(5.5), y(5.5), 13.0 * u, 13.0 * u), 2.0 * u, stroke, color);
+        }
+        Icon::Restore => {
+            c.stroke_rounded(Rect::new(x(5.0), y(8.5), 10.5 * u, 10.5 * u), 1.8 * u, stroke, color);
+            c.draw_line(x(8.5), y(8.0), x(8.5), y(5.5), stroke, color);
+            c.draw_line(x(8.5), y(5.5), x(18.5), y(5.5), stroke, color);
+            c.draw_line(x(18.5), y(5.5), x(18.5), y(15.5), stroke, color);
+            c.draw_line(x(18.5), y(15.5), x(16.0), y(15.5), stroke, color);
         }
     }
 }
