@@ -40,12 +40,12 @@ pub enum ServiceState {
 impl fmt::Display for ServiceState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ServiceState::NotInstalled => f.write_str("not installed"),
-            ServiceState::Stopped => f.write_str("stopped"),
-            ServiceState::StartPending => f.write_str("starting"),
-            ServiceState::StopPending => f.write_str("stopping"),
-            ServiceState::Running => f.write_str("running"),
-            ServiceState::Other(s) => write!(f, "state {s}"),
+            ServiceState::NotInstalled => f.write_str("未安装"),
+            ServiceState::Stopped => f.write_str("已停止"),
+            ServiceState::StartPending => f.write_str("正在启动"),
+            ServiceState::StopPending => f.write_str("正在停止"),
+            ServiceState::Running => f.write_str("运行中"),
+            ServiceState::Other(s) => write!(f, "状态码 {s}"),
         }
     }
 }

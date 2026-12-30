@@ -149,19 +149,6 @@ impl Canvas {
         }
     }
 
-    pub fn fill_rounded_gradient(&self, r: Rect, radius: f32, c1: Argb, c2: Argb, mode: LinearGradientMode) {
-        let Some(path) = rounded_path(r, radius) else { return };
-        let rf = RectF { X: r.x, Y: r.y, Width: r.w.max(1.0), Height: r.h.max(1.0) };
-        unsafe {
-            let mut br: *mut GpLineGradient = ptr::null_mut();
-            if GdipCreateLineBrushFromRect(&rf, c1.0, c2.0, mode, WrapModeTileFlipXY, &mut br) == 0 && !br.is_null() {
-                GdipFillPath(self.gp, br.cast(), path);
-                GdipDeleteBrush(br.cast());
-            }
-            GdipDeletePath(path);
-        }
-    }
-
     pub fn stroke_rounded(&self, r: Rect, radius: f32, width: f32, color: Argb) {
         let Some(path) = rounded_path(r, radius) else { return };
         unsafe {
@@ -172,19 +159,6 @@ impl Canvas {
             }
             GdipDeletePath(path);
         }
-    }
-
-    pub fn clip_rounded(&self, r: Rect, radius: f32) {
-        if let Some(path) = rounded_path(r, radius) {
-            unsafe {
-                GdipSetClipPath(self.gp, path, CombineModeReplace);
-                GdipDeletePath(path);
-            }
-        }
-    }
-
-    pub fn reset_clip(&self) {
-        unsafe { GdipResetClip(self.gp) };
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, color: Argb) {

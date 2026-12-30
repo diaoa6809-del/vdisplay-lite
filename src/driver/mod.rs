@@ -25,12 +25,12 @@ pub enum DeviceStatus {
 impl fmt::Display for DeviceStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DeviceStatus::Ok => f.write_str("OK (started)"),
-            DeviceStatus::NotInstalled => f.write_str("not installed"),
-            DeviceStatus::Disabled => f.write_str("disabled in Device Manager"),
-            DeviceStatus::RestartRequired => f.write_str("restart required"),
-            DeviceStatus::Problem(p) => write!(f, "device problem code {p}"),
-            DeviceStatus::NotStarted => f.write_str("present but not started"),
+            DeviceStatus::Ok => f.write_str("运行正常"),
+            DeviceStatus::NotInstalled => f.write_str("未安装"),
+            DeviceStatus::Disabled => f.write_str("已在设备管理器中禁用"),
+            DeviceStatus::RestartRequired => f.write_str("需要重启系统生效"),
+            DeviceStatus::Problem(p) => write!(f, "设备异常（错误码 {p}）"),
+            DeviceStatus::NotStarted => f.write_str("已检测到但未启动"),
         }
     }
 }

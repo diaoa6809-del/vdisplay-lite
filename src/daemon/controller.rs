@@ -90,7 +90,7 @@ impl Controller {
     /// Set exact virtual display count directly (used by Session 0 Service & remote Tray/CLI).
     pub fn set_virtual_count(&mut self, count: usize) -> Result<String, String> {
         self.session.lock().unwrap().set_desired(count).map_err(|e| e.to_string())?;
-        Ok(format!("virtual displays: {count}"))
+        Ok(format!("当前虚拟显示器数量：{count}"))
     }
 
     /// Re-verify driver handle and restore displays/profile after sleep/hibernate resume.
@@ -167,7 +167,7 @@ impl Controller {
         let n = cfg.profiles.len();
         self.config = cfg;
         log_info!("reloaded {} profile(s) from {}", n, self.config_path.display());
-        Ok(format!("reloaded {n} profile(s)"))
+        Ok(format!("已重载 {n} 个场景预设"))
     }
 
     /// Apply a named profile from `profiles.json`.
@@ -266,7 +266,7 @@ impl Controller {
         self.active_profile = Some(name.to_string());
         self.config.active_profile = Some(name.to_string());
         let _ = profile::save_atomic(&self.config_path, &self.config);
-        Ok(format!("applied profile '{name}' ({need_virt} virtual)"))
+        Ok(format!("已切换到场景「{name}」（{need_virt} 块虚拟屏）"))
     }
 
     pub fn add_virtual(&mut self) -> Result<String, String> {
@@ -277,13 +277,13 @@ impl Controller {
         let target = cur + 1;
         self.session.lock().unwrap().set_desired(target).map_err(|e| e.to_string())?;
         self.active_profile = None;
-        Ok(format!("virtual displays: {target}"))
+        Ok(format!("已添加虚拟屏（当前 {target} 块）"))
     }
 
     pub fn remove_virtual(&mut self) -> Result<String, String> {
         let cur = self.session.lock().unwrap().desired();
         if cur == 0 {
-            return Ok("no virtual displays active".into());
+            return Ok("当前没有活动的虚拟显示器".into());
         }
         if cur == 1 {
             // Ensure at least one physical display is active before unplugging the last virtual display!
@@ -299,7 +299,7 @@ impl Controller {
         } else {
             self.active_profile = None;
         }
-        Ok(format!("virtual displays: {target}"))
+        Ok(format!("已移除虚拟屏（剩余 {target} 块）"))
     }
 
     pub fn restore_desktop(&mut self) -> Result<String, String> {
@@ -310,7 +310,7 @@ impl Controller {
             let _ = self.session.lock().unwrap().set_desired(0);
             self.pre_virtual_snapshot = None;
             self.active_profile = None;
-            Ok("restored physical desktop".into())
+            Ok("已恢复纯物理桌面".into())
         }
     }
 

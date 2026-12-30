@@ -303,8 +303,43 @@ pub fn load_or_init(path: &Path) -> Result<ProfileConfig, ProfileError> {
         return Ok(cfg);
     }
     let text = fs::read_to_string(path).map_err(|e| ProfileError::Io(format!("{}: {e}", path.display())))?;
-    let cfg: ProfileConfig = serde_json::from_str(&text).map_err(|e| ProfileError::Json(e.to_string()))?;
+    let mut cfg: ProfileConfig = serde_json::from_str(&text).map_err(|e| ProfileError::Json(e.to_string()))?;
+    if migrate_legacy_english_descriptions(&mut cfg) {
+        let _ = save_atomic(path, &cfg);
+    }
     Ok(cfg)
+}
+
+/// Upgrade exact legacy English default descriptions to Chinese without altering custom user edits.
+fn migrate_legacy_english_descriptions(cfg: &mut ProfileConfig) -> bool {
+    let mapping = [
+        ("desktop", "Physical monitor(s) only, no virtual displays", "纯物理屏模式（关闭所有虚拟显示器）"),
+        (
+            "tablet-ext",
+            "Extend desktop with one 1920x1080@60 virtual display on the right",
+            "扩展副屏：右侧 1920×1080@60 125% 缩放",
+        ),
+        (
+            "debug-dual",
+            "Multi-screen debug: 1080p portrait (left) + 2560x1440 150% (right)",
+            "多屏调试：左 1080p 竖屏 + 右 2K 150%",
+        ),
+        (
+            "stream-only",
+            "Single 1920x1080@60 virtual display for streaming, physical screens off",
+            "串流专用：关闭物理屏，单虚拟屏 1080p@60 主屏",
+        ),
+    ];
+    let mut changed = false;
+    for (key, old_en, new_zh) in mapping {
+        if let Some(p) = cfg.profiles.get_mut(key) {
+            if p.description == old_en {
+                p.description = new_zh.into();
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Atomically persist `profiles.json` using temp file + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
