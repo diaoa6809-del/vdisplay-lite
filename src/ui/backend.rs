@@ -127,6 +127,13 @@ impl ServiceClientState {
         Ok(format!("已删除场景预设「{name}」"))
     }
 
+    pub fn upsert_profile(&mut self, name: &str, prof: profile::Profile) -> Result<String, String> {
+        prof.validate().map_err(|e| e.to_string())?;
+        self.config.profiles.insert(name.to_string(), prof);
+        profile::save_atomic(&self.config_path, &self.config).map_err(|e| e.to_string())?;
+        Ok(format!("已保存预设「{name}」"))
+    }
+
     pub fn reload_config(&mut self) -> Result<String, String> {
         self.config = profile::load_or_init(&self.config_path).map_err(|e| e.to_string())?;
         Ok(format!("已重载 {} 个场景预设", self.config.profiles.len()))
@@ -193,6 +200,13 @@ impl Backend {
         match self {
             Backend::Embedded(c) => c.lock().unwrap().delete_profile(name),
             Backend::ServiceClient(s) => s.lock().unwrap().delete_profile(name),
+        }
+    }
+
+    pub fn upsert_profile(&self, name: &str, prof: profile::Profile) -> Result<String, String> {
+        match self {
+            Backend::Embedded(c) => c.lock().unwrap().upsert_profile(name, prof),
+            Backend::ServiceClient(s) => s.lock().unwrap().upsert_profile(name, prof),
         }
     }
 

@@ -1,24 +1,29 @@
 //! Light-only, calm, high-legibility Chinese GUI console for vdisplay-lite.
 //!
-//! Design priorities:
-//! * Clear visual center: spacious proportional Multi-Monitor Topology view at top-center.
+//! Features:
+//! * Integrated borderless custom titlebar (draggable header, native Win11 rounded corners,
+//!   custom minimize & hide-to-tray controls).
+//! * Clear visual center: spacious proportional Multi-Monitor Topology view.
+//! * Scrollable 4-row profile deck (zero overflow at any profile count or DPI).
+//! * Built-in visual GUI Profile Editor (no raw JSON editing required).
+//! * Guided Custom Modes workflow with high-visibility UAC refresh & re-plug action banner.
 //! * Zero distracting animations or background timers (instant crisp repaints, 0% idle CPU).
-//! * 100% Simplified Chinese copy with readable typography (`Microsoft YaHei UI` + `Cascadia Mono`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{mem, ptr};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_TAB, VK_UP,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -26,12 +31,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::daemon::service::{self, ServiceState};
 use crate::driver::custom_modes::{self, CustomMode, CustomModeError};
 use crate::ipc::DaemonStatus;
+use crate::profile::{PhysicalMode, Placement, Profile, RelativeEdge, VirtualDisplaySpec};
 use crate::topology::{self, DisplayInfo, desktop_size};
 use crate::ui::autostart;
 use crate::ui::backend::Backend;
 use crate::ui::gfx::{Canvas, GdiPlusGuard, Icon, Rect, draw_icon};
 use crate::ui::lucian_widgets::{
-    BtnStyle, ProfileCardItem, ProfileRadioDeck, SegmentedTabs, StatusUptimeCard, ToggleSwitch, draw_button,
+    BtnStyle, ProfileCardItem, ProfileRadioDeck, SegmentedTabs, StatusUptimeCard, ToggleSwitch, VISIBLE_PROFILES,
+    draw_button,
 };
 use crate::ui::theme::{Argb, LIGHT, Theme};
 use crate::win::{OwnedIcon, last_error, shell_elevate_self, wide};
@@ -41,6 +48,7 @@ const MAIN_WND_CLASS: &str = "vdisplay_lite_main_gui";
 pub const WM_GUI_REFRESH: u32 = WM_USER + 40;
 const WM_GUI_FEEDBACK: u32 = WM_USER + 41;
 pub const WM_GUI_SELECT_TAB: u32 = WM_USER + 43;
+pub const WM_GUI_OPEN_EDITOR: u32 = WM_USER + 44;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const CF_UNICODETEXT: u32 = 13;
@@ -52,11 +60,18 @@ const IDC_EDT_SAVE_NAME: usize = 4001;
 const IDC_EDT_W: usize = 4002;
 const IDC_EDT_H: usize = 4003;
 const IDC_EDT_HZ: usize = 4004;
+const IDC_EDT_PROF_DESC: usize = 4005;
+const IDC_EDT_ED_W: usize = 4006;
+const IDC_EDT_ED_H: usize = 4007;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitId {
+    // Integrated Titlebar
     Tab(usize),
     RefreshTop,
+    WinMinimize,
+    WinClose,
+    // Tab 0: Workspace
     ProfileCard(usize),
     ApplyProfile,
     AddVirtual,
@@ -64,16 +79,37 @@ enum HitId {
     RestoreDesktop,
     SaveProfile,
     DeleteProfile,
-    OpenConfig,
+    EditProfile,
     ReloadConfig,
+    // Visual Profile Editor
+    EdBack,
+    EdOpenJson,
+    EdHotkey(usize),
+    EdPhysMode(usize),
+    EdVirtTab(usize),
+    EdVirtAdd,
+    EdVirtRemove,
+    EdResPreset(usize),
+    EdHzPreset(usize),
+    EdRotPreset(usize),
+    EdDpiPreset(usize),
+    EdPlacePreset(usize),
+    EdTogglePrimary,
+    EdSave,
+    EdSaveAndApply,
+    // Tab 1: Custom Modes
+    ModeBannerRefresh,
+    ModeBannerReplug,
     ModeSlot(u8),
     ModePreset(usize),
     ModeSet,
     ModeRemove,
+    // Tab 2: Service & Stream
     SwitchAutostart,
     SwitchService,
     CopyDoCmd,
     CopyUndoCmd,
+    // Footer
     OpenLog,
     HideTray,
     QuitApp,
@@ -135,6 +171,16 @@ struct EditControls {
     width: HWND,
     height: HWND,
     hz: HWND,
+    prof_desc: HWND,
+    ed_w: HWND,
+    ed_h: HWND,
+}
+
+struct ProfileEditorState {
+    key: String,
+    draft: Profile,
+    selected_virt: usize,
+    sw_primary: ToggleSwitch,
 }
 
 const MODE_PRESETS: [(&str, u32, u32, u32); 4] = [
@@ -142,6 +188,39 @@ const MODE_PRESETS: [(&str, u32, u32, u32); 4] = [
     ("4K 高清", 3840, 2160, 60),
     ("副屏 1200p", 1920, 1200, 60),
     ("带鱼屏 144Hz", 2560, 1080, 144),
+];
+
+const ED_HOTKEYS: [(&str, Option<&str>); 5] = [
+    ("无", None),
+    ("Alt+1", Some("Ctrl+Alt+1")),
+    ("Alt+2", Some("Ctrl+Alt+2")),
+    ("Alt+3", Some("Ctrl+Alt+3")),
+    ("Alt+4", Some("Ctrl+Alt+4")),
+];
+
+const ED_RES_PRESETS: [(&str, u32, u32); 4] = [
+    ("1920×1080", 1920, 1080),
+    ("2560×1440", 2560, 1440),
+    ("2560×1600", 2560, 1600),
+    ("3840×2160", 3840, 2160),
+];
+
+const ED_HZ_PRESETS: [u32; 4] = [60, 100, 120, 144];
+const ED_ROT_PRESETS: [(&str, u32); 4] = [("0° 横屏", 0), ("90° 竖屏", 90), ("180°", 180), ("270°", 270)];
+const ED_DPI_PRESETS: [(&str, Option<u32>); 6] = [
+    ("自动", None),
+    ("100%", Some(100)),
+    ("125%", Some(125)),
+    ("150%", Some(150)),
+    ("175%", Some(175)),
+    ("200%", Some(200)),
+];
+const ED_PLACE_PRESETS: [(&str, Placement); 5] = [
+    ("右侧", Placement::Relative { relative: RelativeEdge::Right }),
+    ("左侧", Placement::Relative { relative: RelativeEdge::Left }),
+    ("上方", Placement::Relative { relative: RelativeEdge::Above }),
+    ("下方", Placement::Relative { relative: RelativeEdge::Below }),
+    ("坐标(0,0)", Placement::Absolute { x: 0, y: 0 }),
 ];
 
 /// Map built-in profile keys to clean Chinese display names while preserving user custom names.
@@ -175,6 +254,10 @@ struct GuiState {
     custom_modes: [Option<CustomMode>; 5],
     selected_slot: u8,
     config_path: PathBuf,
+    /// Prominent amber banner message on Tab 1 after triggering UAC write/clear.
+    mode_pending_refresh: Option<String>,
+    /// When `Some`, Tab 0 renders the integrated visual GUI Profile Editor.
+    editing_profile: Option<ProfileEditorState>,
 
     // Static widgets
     tabs: SegmentedTabs,
@@ -183,7 +266,7 @@ struct GuiState {
     sw_autostart: ToggleSwitch,
     sw_service: ToggleSwitch,
 
-    // Static footer notice (replaces animated floating toast)
+    // Static footer notice
     notice_text: String,
     notice_kind: NoticeKind,
     pending_notice: Arc<Mutex<Option<(String, NoticeKind)>>>,
@@ -205,13 +288,80 @@ impl GuiState {
 
     fn sync_edit_visibility(&self) {
         let t = self.tabs.selected;
+        let in_ed = t == 0 && self.editing_profile.is_some();
+        let has_virt = self
+            .editing_profile
+            .as_ref()
+            .map(|e| !e.draft.virtual_displays.is_empty())
+            .unwrap_or(false);
         unsafe {
-            ShowWindow(self.edits.save_name, if t == 0 { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.edits.save_name, if t == 0 && !in_ed { SW_SHOW } else { SW_HIDE });
             let show_m = if t == 1 { SW_SHOW } else { SW_HIDE };
             ShowWindow(self.edits.width, show_m);
             ShowWindow(self.edits.height, show_m);
             ShowWindow(self.edits.hz, show_m);
+            ShowWindow(self.edits.prof_desc, if in_ed { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.edits.ed_w, if in_ed && has_virt { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.edits.ed_h, if in_ed && has_virt { SW_SHOW } else { SW_HIDE });
         }
+    }
+
+    /// Sync current `EDIT` inputs into `editing_profile.draft` before switching virtual screen or saving.
+    fn pull_editor_edits(&mut self) {
+        if let Some(ed) = self.editing_profile.as_mut() {
+            ed.draft.description = get_edit_text(self.edits.prof_desc);
+            if let Some(v) = ed.draft.virtual_displays.get_mut(ed.selected_virt) {
+                if let Ok(w) = get_edit_text(self.edits.ed_w).parse::<u32>() {
+                    if (320..=15360).contains(&w) {
+                        v.width = w;
+                    }
+                }
+                if let Ok(h) = get_edit_text(self.edits.ed_h).parse::<u32>() {
+                    if (240..=8640).contains(&h) {
+                        v.height = h;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Push `editing_profile.draft[selected_virt]` fields into the Win32 `EDIT` boxes.
+    fn push_editor_edits(&mut self) {
+        if let Some(ed) = self.editing_profile.as_mut() {
+            set_edit_text(self.edits.prof_desc, &ed.draft.description);
+            if let Some(v) = ed.draft.virtual_displays.get(ed.selected_virt) {
+                set_edit_text(self.edits.ed_w, &v.width.to_string());
+                set_edit_text(self.edits.ed_h, &v.height.to_string());
+                ed.sw_primary.on = v.primary;
+            }
+        }
+        self.sync_edit_visibility();
+    }
+
+    fn open_profile_editor(&mut self, key: &str) {
+        let (cfg, _) = self.backend.config_snapshot();
+        let Some(prof) = cfg.profiles.get(key).cloned() else {
+            self.set_notice("未找到选中的场景预设", NoticeKind::Error);
+            return;
+        };
+        let init_primary = prof.virtual_displays.first().map(|v| v.primary).unwrap_or(false);
+        self.editing_profile = Some(ProfileEditorState {
+            key: key.to_string(),
+            draft: prof,
+            selected_virt: 0,
+            sw_primary: ToggleSwitch::new(init_primary),
+        });
+        self.tabs.select(0);
+        self.push_editor_edits();
+        self.set_notice(format!("正在编辑场景预设「{}」", chinese_profile_title(key)), NoticeKind::Neutral);
+    }
+
+    fn close_profile_editor(&mut self) {
+        self.editing_profile = None;
+        self.notice_text = "就绪 · 拖动顶部栏可移动窗口，关闭按钮将最小化到系统托盘".into();
+        self.notice_kind = NoticeKind::Neutral;
+        self.sync_edit_visibility();
+        unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
     }
 }
 
@@ -247,7 +397,8 @@ pub fn create_main_window(
     unsafe { RegisterClassExW(&wc) };
 
     let title_w = wide("虚拟显示器控制台 · vdisplay-lite");
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    // Borderless popup window with native Win11 rounded corners & integrated header drag
+    let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -269,19 +420,25 @@ pub fn create_main_window(
         return None;
     }
 
+    // Native Windows 11 rounded corners & subtle system drop shadow
+    let corner_pref = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corner_pref as *const _ as *const _,
+            mem::size_of_val(&corner_pref) as u32,
+        );
+    }
+
     let dpi = unsafe {
         let d = GetDpiForWindow(hwnd) as i32;
         if d > 0 { d } else { 96 }
     };
     let si = |px: i32| (px * dpi + 48) / 96;
 
-    let (mut wr, mut cr): (RECT, RECT) = unsafe { (mem::zeroed(), mem::zeroed()) };
-    unsafe {
-        GetWindowRect(hwnd, &mut wr);
-        GetClientRect(hwnd, &mut cr);
-    }
-    let win_w = si(BASE_CLIENT_W) + (wr.right - wr.left) - (cr.right - cr.left);
-    let win_h = si(BASE_CLIENT_H) + (wr.bottom - wr.top) - (cr.bottom - cr.top);
+    let win_w = si(BASE_CLIENT_W);
+    let win_h = si(BASE_CLIENT_H);
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     unsafe { MoveWindow(hwnd, ((scr_w - win_w) / 2).max(20), ((scr_h - win_h) / 2).max(20), win_w, win_h, 0) };
@@ -325,9 +482,14 @@ pub fn create_main_window(
 
     let edits = EditControls {
         save_name: mk_edit("我的布局", false, 578, 491, 142, 20, IDC_EDT_SAVE_NAME, fonts.body),
-        width: mk_edit("2560", true, 512, 346, 80, 19, IDC_EDT_W, fonts.mono_bold),
-        height: mk_edit("1600", true, 614, 346, 80, 19, IDC_EDT_H, fonts.mono_bold),
-        hz: mk_edit("120", true, 716, 346, 72, 19, IDC_EDT_HZ, fonts.mono_bold),
+        // Tab 1 Custom Modes inputs (vertically centered inside y=344..378 frames)
+        width: mk_edit("2560", true, 512, 354, 80, 19, IDC_EDT_W, fonts.mono_bold),
+        height: mk_edit("1600", true, 614, 354, 80, 19, IDC_EDT_H, fonts.mono_bold),
+        hz: mk_edit("120", true, 716, 354, 72, 19, IDC_EDT_HZ, fonts.mono_bold),
+        // Visual Profile Editor inputs
+        prof_desc: mk_edit("", false, 116, 145, 308, 20, IDC_EDT_PROF_DESC, fonts.body),
+        ed_w: mk_edit("1920", true, 512, 305, 58, 19, IDC_EDT_ED_W, fonts.mono_bold),
+        ed_h: mk_edit("1080", true, 601, 305, 58, 19, IDC_EDT_ED_H, fonts.mono_bold),
     };
 
     let init_status = backend.status();
@@ -353,19 +515,21 @@ pub fn create_main_window(
         custom_modes: [None; 5],
         selected_slot: 0,
         config_path,
+        mode_pending_refresh: None,
+        editing_profile: None,
         tabs: SegmentedTabs::new(["场景工作台", "自定义分辨率", "后台服务与串流"]),
         profiles: ProfileRadioDeck::new(),
         uptime: StatusUptimeCard::new(),
         sw_autostart: ToggleSwitch::new(init_auto),
         sw_service: ToggleSwitch::new(init_svc == ServiceState::Running),
-        notice_text: "就绪 · 关闭窗口将最小化到系统托盘，不影响虚拟显示器运行".into(),
+        notice_text: "就绪 · 拖动顶部栏可移动窗口，关闭按钮将最小化到系统托盘".into(),
         notice_kind: NoticeKind::Neutral,
         pending_notice: Arc::new(Mutex::new(None)),
         hover: None,
         pressed: None,
         focus: FocusZone::None,
         tracking_mouse: false,
-        hit_rects: Vec::with_capacity(32),
+        hit_rects: Vec::with_capacity(48),
     });
 
     refresh_data(&mut state, true);
@@ -456,6 +620,8 @@ fn refresh_data(state: &mut GuiState, snap_selection: bool) {
     state.profiles.active_key = state.status.active_profile.clone();
     if snap_selection || state.profiles.selected >= state.profiles.items.len() {
         state.profiles.snap_to_active();
+    } else {
+        state.profiles.ensure_selected_visible();
     }
 
     unsafe { InvalidateRect(state.hwnd, ptr::null(), 0) };
@@ -550,6 +716,18 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
     match msg {
         WM_ERASEBKGND => 1,
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe { ScreenToClient(hwnd, &mut pt) };
+            let header_h = 58.0 * state.dpi as f32 / 96.0;
+            if pt.y >= 0 && (pt.y as f32) < header_h && hit_test(state, pt.x as f32, pt.y as f32).is_none() {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
         WM_PAINT => {
             paint_gui(state);
             0
@@ -561,6 +739,14 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 SetBkColor(hdc, LIGHT.surface_2.to_colorref());
             }
             state.fonts.edit_bg as LRESULT
+        }
+        WM_MOUSEWHEEL => {
+            if state.tabs.selected == 0 && state.editing_profile.is_none() {
+                let delta = ((wparam >> 16) as i16) as i32;
+                state.profiles.scroll_by(if delta < 0 { 1 } else { -1 });
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            }
+            0
         }
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as f32;
@@ -633,9 +819,20 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_GUI_SELECT_TAB => {
             let idx = (wparam as usize).min(2);
+            if state.editing_profile.is_some() {
+                state.close_profile_editor();
+            }
             state.tabs.select(idx);
             state.sync_edit_visibility();
             unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            0
+        }
+        WM_GUI_OPEN_EDITOR => {
+            let idx = (wparam as usize).min(state.profiles.items.len().saturating_sub(1));
+            if let Some(it) = state.profiles.items.get(idx) {
+                let key = it.key.clone();
+                state.open_profile_editor(&key);
+            }
             0
         }
         WM_CLOSE => {
@@ -656,6 +853,12 @@ fn hit_test(state: &GuiState, px: f32, py: f32) -> Option<HitId> {
 }
 
 fn handle_keydown(state: &mut GuiState, vk: u16) {
+    if state.editing_profile.is_some() {
+        if vk == VK_ESCAPE {
+            state.close_profile_editor();
+        }
+        return;
+    }
     match vk {
         VK_TAB => {
             state.focus = match state.focus {
@@ -690,12 +893,12 @@ fn handle_keydown(state: &mut GuiState, vk: u16) {
             state.sync_edit_visibility();
         }
         VK_UP if state.tabs.selected == 0 && !state.profiles.items.is_empty() => {
-            let n = state.profiles.items.len().min(5);
+            let n = state.profiles.items.len();
             state.profiles.select((state.profiles.selected + n - 1) % n);
             state.focus = FocusZone::Profiles;
         }
         VK_DOWN if state.tabs.selected == 0 && !state.profiles.items.is_empty() => {
-            let n = state.profiles.items.len().min(5);
+            let n = state.profiles.items.len();
             state.profiles.select((state.profiles.selected + 1) % n);
             state.focus = FocusZone::Profiles;
         }
@@ -716,14 +919,24 @@ fn handle_keydown(state: &mut GuiState, vk: u16) {
 fn on_click(state: &mut GuiState, hit: HitId) {
     match hit {
         HitId::Tab(i) => {
+            if state.editing_profile.is_some() {
+                state.close_profile_editor();
+            }
             state.tabs.select(i);
             state.sync_edit_visibility();
             state.focus = FocusZone::Tabs;
         }
         HitId::RefreshTop => {
+            state.mode_pending_refresh = None;
             refresh_data(state, false);
-            state.set_notice("已刷新显示器拓扑与驱动状态", NoticeKind::Success);
+            state.set_notice("已刷新显示器拓扑、自定义槽位与驱动状态", NoticeKind::Success);
         }
+        HitId::WinMinimize => unsafe {
+            ShowWindow(state.hwnd, SW_MINIMIZE);
+        },
+        HitId::WinClose | HitId::HideTray => unsafe {
+            ShowWindow(state.hwnd, SW_HIDE);
+        },
         HitId::ProfileCard(idx) => {
             let already = state.profiles.selected == idx;
             state.profiles.select(idx);
@@ -763,9 +976,170 @@ fn on_click(state: &mut GuiState, hit: HitId) {
                 spawn_action(state, &format!("正在删除预设「{title}」..."), move |b| b.delete_profile(&key));
             }
         }
-        HitId::OpenConfig => open_path(&state.config_path),
+        HitId::EditProfile => {
+            if let Some(item) = state.profiles.items.get(state.profiles.selected) {
+                let key = item.key.clone();
+                state.open_profile_editor(&key);
+            }
+        }
         HitId::ReloadConfig => {
             spawn_action(state, "正在重载配置文件与热键...", |b| b.reload_config());
+        }
+
+        // ---------------- Visual Profile Editor actions
+        HitId::EdBack => state.close_profile_editor(),
+        HitId::EdOpenJson => open_path(&state.config_path),
+        HitId::EdHotkey(i) => {
+            state.pull_editor_edits();
+            if let (Some(ed), Some(&(_, hk))) = (state.editing_profile.as_mut(), ED_HOTKEYS.get(i)) {
+                ed.draft.hotkey = hk.map(String::from);
+            }
+        }
+        HitId::EdPhysMode(i) => {
+            state.pull_editor_edits();
+            if let Some(ed) = state.editing_profile.as_mut() {
+                ed.draft.physical.mode = match i {
+                    0 => PhysicalMode::Keep,
+                    1 => PhysicalMode::EnableAll,
+                    _ => PhysicalMode::DisableAll,
+                };
+                if ed.draft.physical.mode != PhysicalMode::Custom {
+                    ed.draft.physical.displays.clear();
+                }
+            }
+        }
+        HitId::EdVirtTab(i) => {
+            state.pull_editor_edits();
+            if let Some(ed) = state.editing_profile.as_mut() {
+                if i < ed.draft.virtual_displays.len() {
+                    ed.selected_virt = i;
+                }
+            }
+            state.push_editor_edits();
+        }
+        HitId::EdVirtAdd => {
+            state.pull_editor_edits();
+            if let Some(ed) = state.editing_profile.as_mut() {
+                if ed.draft.virtual_displays.len() < 4 {
+                    ed.draft.virtual_displays.push(VirtualDisplaySpec {
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: Some(60),
+                        rotation: 0,
+                        dpi_scale: Some(100),
+                        primary: false,
+                        placement: Placement::Relative { relative: RelativeEdge::Right },
+                    });
+                    ed.selected_virt = ed.draft.virtual_displays.len() - 1;
+                }
+            }
+            state.push_editor_edits();
+        }
+        HitId::EdVirtRemove => {
+            state.pull_editor_edits();
+            if let Some(ed) = state.editing_profile.as_mut() {
+                if ed.selected_virt < ed.draft.virtual_displays.len() {
+                    ed.draft.virtual_displays.remove(ed.selected_virt);
+                    if ed.selected_virt >= ed.draft.virtual_displays.len() && ed.selected_virt > 0 {
+                        ed.selected_virt -= 1;
+                    }
+                }
+            }
+            state.push_editor_edits();
+        }
+        HitId::EdResPreset(i) => {
+            state.pull_editor_edits();
+            if let (Some(ed), Some(&(_, w, h))) = (state.editing_profile.as_mut(), ED_RES_PRESETS.get(i)) {
+                if let Some(v) = ed.draft.virtual_displays.get_mut(ed.selected_virt) {
+                    v.width = w;
+                    v.height = h;
+                }
+            }
+            state.push_editor_edits();
+        }
+        HitId::EdHzPreset(i) => {
+            state.pull_editor_edits();
+            if let (Some(ed), Some(&hz)) = (state.editing_profile.as_mut(), ED_HZ_PRESETS.get(i)) {
+                if let Some(v) = ed.draft.virtual_displays.get_mut(ed.selected_virt) {
+                    v.refresh_hz = Some(hz);
+                }
+            }
+        }
+        HitId::EdRotPreset(i) => {
+            state.pull_editor_edits();
+            if let (Some(ed), Some(&(_, rot))) = (state.editing_profile.as_mut(), ED_ROT_PRESETS.get(i)) {
+                if let Some(v) = ed.draft.virtual_displays.get_mut(ed.selected_virt) {
+                    v.rotation = rot;
+                }
+            }
+        }
+        HitId::EdDpiPreset(i) => {
+            state.pull_editor_edits();
+            if let (Some(ed), Some(&(_, dpi))) = (state.editing_profile.as_mut(), ED_DPI_PRESETS.get(i)) {
+                if let Some(v) = ed.draft.virtual_displays.get_mut(ed.selected_virt) {
+                    v.dpi_scale = dpi;
+                }
+            }
+        }
+        HitId::EdPlacePreset(i) => {
+            state.pull_editor_edits();
+            if let (Some(ed), Some(&(_, pl))) = (state.editing_profile.as_mut(), ED_PLACE_PRESETS.get(i)) {
+                if let Some(v) = ed.draft.virtual_displays.get_mut(ed.selected_virt) {
+                    v.placement = pl;
+                }
+            }
+        }
+        HitId::EdTogglePrimary => {
+            state.pull_editor_edits();
+            if let Some(ed) = state.editing_profile.as_mut() {
+                let next = !ed.sw_primary.on;
+                ed.sw_primary.on = next;
+                for (idx, v) in ed.draft.virtual_displays.iter_mut().enumerate() {
+                    v.primary = if idx == ed.selected_virt { next } else if next { false } else { v.primary };
+                }
+            }
+        }
+        HitId::EdSave | HitId::EdSaveAndApply => {
+            let apply_after = hit == HitId::EdSaveAndApply;
+            state.pull_editor_edits();
+            let Some((key, draft)) = state.editing_profile.as_ref().map(|e| (e.key.clone(), e.draft.clone())) else {
+                return;
+            };
+            if let Err(e) = draft.validate() {
+                state.set_notice(format!("校验未通过：{e}"), NoticeKind::Error);
+                return;
+            }
+            let title = chinese_profile_title(&key);
+            state.close_profile_editor();
+            if apply_after {
+                spawn_action(state, &format!("正在保存并应用「{title}」..."), move |b| {
+                    b.upsert_profile(&key, draft)?;
+                    b.apply_profile(&key)
+                });
+            } else {
+                spawn_action(state, &format!("正在保存预设「{title}」..."), move |b| b.upsert_profile(&key, draft));
+            }
+        }
+
+        // ---------------- Tab 1: Custom Modes actions
+        HitId::ModeBannerRefresh => {
+            state.mode_pending_refresh = None;
+            refresh_data(state, false);
+            state.set_notice("已从系统注册表刷新全部 5 组自定义分辨率槽位", NoticeKind::Success);
+        }
+        HitId::ModeBannerReplug => {
+            state.mode_pending_refresh = None;
+            if let Some(active) = state.status.active_profile.clone() {
+                spawn_action(state, "正在重新应用当前场景以加载新分辨率...", move |b| {
+                    b.restore_desktop()?;
+                    b.apply_profile(&active)
+                });
+            } else {
+                spawn_action(state, "正在重新插拔虚拟屏以加载新分辨率...", |b| {
+                    b.remove_virtual()?;
+                    b.add_virtual()
+                });
+            }
         }
         HitId::ModeSlot(slot) => {
             state.selected_slot = slot;
@@ -780,11 +1154,13 @@ fn on_click(state: &mut GuiState, hit: HitId) {
                 set_edit_text(state.edits.width, &w.to_string());
                 set_edit_text(state.edits.height, &h.to_string());
                 set_edit_text(state.edits.hz, &hz.to_string());
-                state.set_notice(format!("已填入预设：{label}（{w}×{h} @{hz}Hz）"), NoticeKind::Neutral);
+                state.set_notice(format!("已填入模板：{label}（{w}×{h} @{hz}Hz），点击下方「写入槽位」保存"), NoticeKind::Neutral);
             }
         }
         HitId::ModeSet => handle_mode_set(state),
         HitId::ModeRemove => handle_mode_remove(state),
+
+        // ---------------- Tab 2: Service & Stream actions
         HitId::SwitchAutostart => {
             let next = !state.sw_autostart.on;
             match autostart::set_enabled(next) {
@@ -816,9 +1192,6 @@ fn on_click(state: &mut GuiState, hit: HitId) {
             }
         }
         HitId::OpenLog => open_path(&state.log_path),
-        HitId::HideTray => unsafe {
-            ShowWindow(state.hwnd, SW_HIDE);
-        },
         HitId::QuitApp => unsafe {
             PostMessageW(state.tray_hwnd, state.tray_shutdown_msg, 0, 0);
         },
@@ -851,10 +1224,18 @@ fn handle_mode_set(state: &mut GuiState) {
     match custom_modes::set_mode(slot, mode) {
         Ok(()) => {
             refresh_data(state, false);
-            state.set_notice(format!("已写入槽位 {slot}：{w}×{h} @{hz}Hz（重插虚拟屏生效）"), NoticeKind::Success);
+            state.mode_pending_refresh = Some(format!(
+                "槽位 {slot} 已写入 {w}×{h} @{hz}Hz！重新插拔虚拟屏后即可在系统显示设置中选用。"
+            ));
+            state.set_notice(format!("已写入槽位 {slot}：{w}×{h} @{hz}Hz"), NoticeKind::Success);
         }
         Err(CustomModeError::NeedElevation) => match shell_elevate_self(&format!("custom-mode set {slot} {w} {h} {hz}")) {
-            Ok(()) => state.set_notice("已请求管理员授权写入注册表，完成后点击「刷新」", NoticeKind::Neutral),
+            Ok(()) => {
+                state.mode_pending_refresh = Some(format!(
+                    "已请求管理员授权写入槽位 {slot}（{w}×{h} @{hz}Hz）——请在弹窗确认后点击右侧「立即刷新槽位」！"
+                ));
+                state.set_notice("等待管理员授权完成，授权后请点击顶部高亮栏的「立即刷新槽位」", NoticeKind::Neutral);
+            }
             Err(e) => state.set_notice(format!("提权失败：{e}"), NoticeKind::Error),
         },
         Err(e) => state.set_notice(format!("写入失败：{e}"), NoticeKind::Error),
@@ -866,10 +1247,16 @@ fn handle_mode_remove(state: &mut GuiState) {
     match custom_modes::remove_mode(slot) {
         Ok(()) => {
             refresh_data(state, false);
+            state.mode_pending_refresh = Some(format!("槽位 {slot} 已清除！重插虚拟屏后生效。"));
             state.set_notice(format!("已清除槽位 {slot}"), NoticeKind::Success);
         }
         Err(CustomModeError::NeedElevation) => match shell_elevate_self(&format!("custom-mode remove {slot}")) {
-            Ok(()) => state.set_notice("已请求管理员授权清除槽位，完成后点击「刷新」", NoticeKind::Neutral),
+            Ok(()) => {
+                state.mode_pending_refresh = Some(format!(
+                    "已请求管理员授权清除槽位 {slot} ——请在弹窗确认后点击右侧「立即刷新槽位」！"
+                ));
+                state.set_notice("等待管理员授权完成，授权后请点击顶部高亮栏的「立即刷新槽位」", NoticeKind::Neutral);
+            }
             Err(e) => state.set_notice(format!("提权失败：{e}"), NoticeKind::Error),
         },
         Err(e) => state.set_notice(format!("清除失败：{e}"), NoticeKind::Error),
@@ -903,15 +1290,15 @@ fn paint_gui(state: &mut GuiState) {
     // Warm alabaster page background
     c.fill_rect(Rect::new(0.0, 0.0, cw as f32, ch as f32), theme.page);
 
-    // ======================== TOP HEADER (y: 0..60)
-    c.fill_rect(Rect::new(0.0, 0.0, cw as f32, s(60.0)), theme.surface);
-    c.draw_line(0.0, s(60.0), cw as f32, s(60.0), 1.0, theme.line);
+    // ======================== INTEGRATED BORDERLESS TITLEBAR (y: 0..58)
+    c.fill_rect(Rect::new(0.0, 0.0, cw as f32, s(58.0)), theme.surface);
+    c.draw_line(0.0, s(58.0), cw as f32, s(58.0), 1.0, theme.line);
 
-    // Brand mark + Chinese title + quiet driver pill
-    let brand_ic = r(20.0, 15.0, 30.0, 30.0);
+    // Left: Brand icon + Chinese title + quiet driver pill
+    let brand_ic = r(18.0, 14.0, 30.0, 30.0);
     c.fill_rounded(brand_ic, s(8.0), theme.accent);
-    draw_icon(&c, Icon::Monitor, brand_ic.x + brand_ic.w * 0.5, brand_ic.y + brand_ic.h * 0.5, s(17.0), 1.8, Argb::rgb(255, 255, 255));
-    c.draw_text("虚拟显示器控制台", r(58.0, 10.0, 156.0, 22.0), state.fonts.brand, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_icon(&c, Icon::Monitor, brand_ic.x + brand_ic.w * 0.5, brand_ic.y + brand_ic.h * 0.5, s(17.0), 1.8 * scale, Argb::rgb(255, 255, 255));
+    c.draw_text("虚拟显示器控制台", r(56.0, 9.0, 152.0, 22.0), state.fonts.brand, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     let drv_ok = state.status.driver_version.is_some();
     let drv_txt = match &state.status.driver_version {
@@ -919,23 +1306,23 @@ fn paint_gui(state: &mut GuiState) {
         None => "驱动未就绪".into(),
     };
     let drv_col = if drv_ok { theme.mint } else { theme.danger };
-    c.fill_circle(s(63.0), s(42.0), s(3.5), drv_col);
-    c.draw_text(&drv_txt, r(72.0, 33.0, 160.0, 18.0), state.fonts.small, drv_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.fill_circle(s(61.0), s(40.0), s(3.5), drv_col);
+    c.draw_text(&drv_txt, r(70.0, 31.0, 156.0, 18.0), state.fonts.small, drv_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // 3-tab navigation bar (centered)
-    let tab_r = r(252.0, 12.0, 376.0, 36.0);
+    // Center: Integrated 3-tab segmented switcher
+    let tab_r = r(236.0, 11.0, 360.0, 36.0);
     let hover_tab = match state.hover {
         Some(HitId::Tab(i)) => Some(i),
         _ => None,
     };
-    state.tabs.draw(&c, tab_r, hover_tab, state.focus == FocusZone::Tabs, state.fonts.body_bold, theme);
-    let tab_w = (tab_r.w - 8.0) / 3.0;
+    state.tabs.draw(&c, tab_r, hover_tab, state.focus == FocusZone::Tabs, state.fonts.body_bold, scale, theme);
+    let tab_w = (tab_r.w - s(8.0)) / 3.0;
     for i in 0..3 {
-        state.hit_rects.push((HitId::Tab(i), Rect::new(tab_r.x + 4.0 + i as f32 * tab_w, tab_r.y, tab_w, tab_r.h)));
+        state.hit_rects.push((HitId::Tab(i), Rect::new(tab_r.x + s(4.0) + i as f32 * tab_w, tab_r.y, tab_w, tab_r.h)));
     }
 
-    // Single crisp Refresh button on top-right
-    let ref_r = r(742.0, 15.0, 78.0, 30.0);
+    // Right: Refresh + subtle divider + custom Minimize (—) + Close-to-tray (×)
+    let ref_r = r(672.0, 14.0, 72.0, 30.0);
     draw_button(
         &c,
         ref_r,
@@ -947,13 +1334,57 @@ fn paint_gui(state: &mut GuiState) {
         false,
         false,
         state.fonts.small,
+        scale,
         theme,
     );
     state.hit_rects.push((HitId::RefreshTop, ref_r));
 
-    // ======================== MAIN TAB CONTENT (y: 74..582)
+    c.draw_line(s(753.0), s(18.0), s(753.0), s(40.0), 1.0, theme.line);
+
+    let min_r = r(762.0, 14.0, 30.0, 30.0);
+    draw_button(
+        &c,
+        min_r,
+        "",
+        Some(Icon::Minus),
+        BtnStyle::Ghost,
+        state.hover == Some(HitId::WinMinimize),
+        state.pressed == Some(HitId::WinMinimize),
+        false,
+        false,
+        state.fonts.small,
+        scale,
+        theme,
+    );
+    state.hit_rects.push((HitId::WinMinimize, min_r));
+
+    let cls_r = r(796.0, 14.0, 30.0, 30.0);
+    let cls_hov = state.hover == Some(HitId::WinClose);
+    draw_button(
+        &c,
+        cls_r,
+        "",
+        Some(Icon::Cross),
+        if cls_hov { BtnStyle::Danger } else { BtnStyle::Ghost },
+        cls_hov,
+        state.pressed == Some(HitId::WinClose),
+        false,
+        false,
+        state.fonts.small,
+        scale,
+        theme,
+    );
+    state.hit_rects.push((HitId::WinClose, cls_r));
+
+    // ======================== MAIN TAB CONTENT (y: 72..582)
     match state.tabs.selected {
-        0 => paint_tab_workspace(state, &c, theme),
+        0 => {
+            if state.editing_profile.is_some() {
+                paint_profile_editor(state, &c, theme);
+            } else {
+                paint_tab_workspace(state, &c, theme);
+            }
+        }
         1 => paint_tab_custom_modes(state, &c, theme),
         _ => paint_tab_service(state, &c, theme),
     }
@@ -976,30 +1407,33 @@ fn paint_gui(state: &mut GuiState) {
     c.draw_text(&state.notice_text, r(34.0, 603.0, 490.0, 28.0), state.fonts.small, notice_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     let log_r = r(536.0, 602.0, 88.0, 30.0);
-    draw_button(&c, log_r, "运行日志", Some(Icon::Log), BtnStyle::Ghost, state.hover == Some(HitId::OpenLog), state.pressed == Some(HitId::OpenLog), false, false, state.fonts.small, theme);
+    draw_button(&c, log_r, "运行日志", Some(Icon::Log), BtnStyle::Ghost, state.hover == Some(HitId::OpenLog), state.pressed == Some(HitId::OpenLog), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::OpenLog, log_r));
 
     let hide_r = r(630.0, 602.0, 98.0, 30.0);
-    draw_button(&c, hide_r, "最小化托盘", Some(Icon::Minimize), BtnStyle::Secondary, state.hover == Some(HitId::HideTray), state.pressed == Some(HitId::HideTray), false, false, state.fonts.small, theme);
+    draw_button(&c, hide_r, "最小化托盘", Some(Icon::Minimize), BtnStyle::Secondary, state.hover == Some(HitId::HideTray), state.pressed == Some(HitId::HideTray), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::HideTray, hide_r));
 
     let quit_r = r(734.0, 602.0, 86.0, 30.0);
-    draw_button(&c, quit_r, "彻底退出", Some(Icon::Power), BtnStyle::Danger, state.hover == Some(HitId::QuitApp), state.pressed == Some(HitId::QuitApp), false, false, state.fonts.small, theme);
+    draw_button(&c, quit_r, "彻底退出", Some(Icon::Power), BtnStyle::Danger, state.hover == Some(HitId::QuitApp), state.pressed == Some(HitId::QuitApp), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::QuitApp, quit_r));
+
+    // Crisp 1px outer frame for borderless window definition
+    c.stroke_rounded(Rect::new(0.5, 0.5, cw as f32 - 1.0, ch as f32 - 1.0), s(8.0), 1.0, theme.line_2);
 
     c.present();
     unsafe { EndPaint(state.hwnd, &mut ps) };
 }
 
-// ---------------------------------------------------------------- Tab 0: 场景工作台 (Clear Visual Center)
+// ---------------------------------------------------------------- Tab 0: 场景工作台
 
 fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, theme: &Theme) {
     let scale = state.dpi as f32 / 96.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
 
-    // ===== VISUAL CENTER: Spacious Live Multi-Monitor Topology Card (y: 74..294, h: 220)
-    let hero_card = r(20.0, 74.0, 800.0, 220.0);
+    // ===== VISUAL CENTER: Spacious Live Multi-Monitor Topology Card (y: 72..292, h: 220)
+    let hero_card = r(20.0, 72.0, 800.0, 220.0);
     c.draw_card_shadow(hero_card, s(14.0), theme.shadow);
     c.fill_rounded(hero_card, s(14.0), theme.surface);
     c.stroke_rounded(hero_card, s(14.0), 1.0, theme.line);
@@ -1010,34 +1444,41 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, theme: &Theme) {
         .as_deref()
         .map(chinese_profile_title)
         .unwrap_or_else(|| "自定义布局".into());
-    c.draw_text("当前屏幕布局", r(38.0, 86.0, 120.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("当前屏幕布局", r(38.0, 84.0, 120.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Clear active profile badge right beside the focal heading
-    let prof_pill = r(150.0, 87.0, 240.0, 22.0);
-    let summary = format!("场景：{active_cn}  ·  活动 {} 屏（虚拟 {}/{}）", state.displays.len(), state.status.virtual_count, state.status.max_displays);
-    c.draw_text(&summary, Rect::new(prof_pill.x, prof_pill.y, s(380.0), prof_pill.h), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let summary = format!(
+        "场景：{active_cn}  ·  活动 {} 屏（虚拟 {}/{}）",
+        state.displays.len(),
+        state.status.virtual_count,
+        state.status.max_displays
+    );
+    c.draw_text(&summary, r(150.0, 85.0, 420.0, 22.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Clean legend
-    c.fill_circle(s(636.0), s(98.0), s(4.5), theme.phys_border);
-    c.draw_text("物理显示器", r(646.0, 88.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.fill_circle(s(726.0), s(98.0), s(4.5), theme.virt_border);
-    c.draw_text("虚拟显示器", r(736.0, 88.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.fill_circle(s(636.0), s(96.0), s(4.5), theme.phys_border);
+    c.draw_text("物理显示器", r(646.0, 86.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.fill_circle(s(726.0), s(96.0), s(4.5), theme.virt_border);
+    c.draw_text("虚拟显示器", r(736.0, 86.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    draw_topology_canvas(c, r(38.0, 118.0, 764.0, 160.0), &state.displays, &state.fonts, state.dpi, theme);
+    draw_topology_canvas(c, r(38.0, 116.0, 764.0, 160.0), &state.displays, &state.fonts, state.dpi, theme);
 
-    // ===== SECONDARY ZONE: Left Profile List (520px) + Right Action Column (266px)
-    let left_card = r(20.0, 308.0, 520.0, 274.0);
+    // ===== SECONDARY ZONE: Left Scrollable Profile List (520px) + Right Action Column (266px)
+    let left_card = r(20.0, 306.0, 520.0, 276.0);
     c.draw_card_shadow(left_card, s(14.0), theme.shadow);
     c.fill_rounded(left_card, s(14.0), theme.surface);
     c.stroke_rounded(left_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("场景预设", r(36.0, 320.0, 100.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.draw_text("单击选中，再次点击或按 Enter 立即切换", r(180.0, 321.0, 344.0, 20.0), state.fonts.small, theme.ink_3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("场景预设", r(36.0, 318.0, 100.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let total_p = state.profiles.items.len();
+    let hint_txt = if total_p > VISIBLE_PROFILES {
+        format!("共 {total_p} 项 · 滚轮滚动 · 双击或按 Enter 切换")
+    } else {
+        "单击选中，再次点击或按 Enter 立即切换".into()
+    };
+    c.draw_text(&hint_txt, r(160.0, 319.0, 364.0, 20.0), state.fonts.small, theme.ink_3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-    let deck_area = r(36.0, 350.0, 488.0, 218.0);
-    let count = state.profiles.items.len().min(5).max(1);
-    let gap = s(7.0);
-    let card_h = ((deck_area.h - gap * (count - 1) as f32) / count as f32).clamp(s(42.0), s(50.0));
+    let deck_area = r(36.0, 348.0, 488.0, 218.0);
+    let gap = s(6.0);
+    let card_h = s(49.5); // 4 * 49.5 + 3 * 6 = 216 <= 218 (never overflows!)
     let hover_card = match state.hover {
         Some(HitId::ProfileCard(i)) => Some(i),
         _ => None,
@@ -1051,74 +1492,285 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, theme: &Theme) {
         state.focus == FocusZone::Profiles,
         state.fonts.body_bold,
         state.fonts.small,
-        state.fonts.small,
+        scale,
         theme,
     );
-    for i in 0..state.profiles.items.len().min(5) {
-        state.hit_rects.push((HitId::ProfileCard(i), state.profiles.card_rect(deck_area, i, card_h, gap)));
+    let has_scroll = state.profiles.items.len() > VISIBLE_PROFILES;
+    for (vis_row, i) in state.profiles.visible_range().enumerate() {
+        state.hit_rects.push((HitId::ProfileCard(i), state.profiles.card_rect(deck_area, vis_row, card_h, gap, has_scroll, scale)));
     }
 
     // Right Action Panel
-    let right_card = r(554.0, 308.0, 266.0, 274.0);
+    let right_card = r(554.0, 306.0, 266.0, 276.0);
     c.draw_card_shadow(right_card, s(14.0), theme.shadow);
     c.fill_rounded(right_card, s(14.0), theme.surface);
     c.stroke_rounded(right_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("快捷操作", r(570.0, 320.0, 120.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("快捷操作", r(570.0, 318.0, 120.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // ONE clear primary CTA button
-    let apply_r = r(570.0, 350.0, 234.0, 36.0);
-    draw_button(c, apply_r, "应用选中场景", Some(Icon::Check), BtnStyle::Primary, state.hover == Some(HitId::ApplyProfile), state.pressed == Some(HitId::ApplyProfile), state.profiles.items.is_empty(), state.focus == FocusZone::PrimaryAction, state.fonts.body_bold, theme);
+    let apply_r = r(570.0, 348.0, 234.0, 36.0);
+    draw_button(c, apply_r, "应用选中场景", Some(Icon::Check), BtnStyle::Primary, state.hover == Some(HitId::ApplyProfile), state.pressed == Some(HitId::ApplyProfile), state.profiles.items.is_empty(), state.focus == FocusZone::PrimaryAction, state.fonts.body_bold, scale, theme);
     state.hit_rects.push((HitId::ApplyProfile, apply_r));
 
-    let add_r = r(570.0, 394.0, 113.0, 30.0);
+    let add_r = r(570.0, 392.0, 113.0, 30.0);
     let can_add = state.status.virtual_count < state.status.max_displays;
-    draw_button(c, add_r, "添加虚拟屏", Some(Icon::Plus), BtnStyle::Secondary, state.hover == Some(HitId::AddVirtual), state.pressed == Some(HitId::AddVirtual), !can_add, false, state.fonts.small, theme);
+    draw_button(c, add_r, "添加虚拟屏", Some(Icon::Plus), BtnStyle::Secondary, state.hover == Some(HitId::AddVirtual), state.pressed == Some(HitId::AddVirtual), !can_add, false, state.fonts.small, scale, theme);
     if can_add {
         state.hit_rects.push((HitId::AddVirtual, add_r));
     }
 
-    let rem_r = r(691.0, 394.0, 113.0, 30.0);
+    let rem_r = r(691.0, 392.0, 113.0, 30.0);
     let can_rem = state.status.virtual_count > 0;
-    draw_button(c, rem_r, "移除虚拟屏", Some(Icon::Minus), BtnStyle::Secondary, state.hover == Some(HitId::RemoveVirtual), state.pressed == Some(HitId::RemoveVirtual), !can_rem, false, state.fonts.small, theme);
+    draw_button(c, rem_r, "移除虚拟屏", Some(Icon::Minus), BtnStyle::Secondary, state.hover == Some(HitId::RemoveVirtual), state.pressed == Some(HitId::RemoveVirtual), !can_rem, false, state.fonts.small, scale, theme);
     if can_rem {
         state.hit_rects.push((HitId::RemoveVirtual, rem_r));
     }
 
-    let desk_r = r(570.0, 430.0, 234.0, 30.0);
-    draw_button(c, desk_r, "恢复纯物理桌面（防黑屏）", Some(Icon::Shield), BtnStyle::Secondary, state.hover == Some(HitId::RestoreDesktop), state.pressed == Some(HitId::RestoreDesktop), false, false, state.fonts.small, theme);
+    let desk_r = r(570.0, 428.0, 234.0, 30.0);
+    draw_button(c, desk_r, "恢复纯物理桌面（防黑屏）", Some(Icon::Shield), BtnStyle::Secondary, state.hover == Some(HitId::RestoreDesktop), state.pressed == Some(HitId::RestoreDesktop), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::RestoreDesktop, desk_r));
 
-    // Save current layout row
-    c.draw_line(s(570.0), s(469.0), s(804.0), s(469.0), 1.0, theme.line);
-    c.draw_text("另存当前布局：", r(570.0, 472.0, 140.0, 14.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_line(s(570.0), s(467.0), s(804.0), s(467.0), 1.0, theme.line);
+    c.draw_text("另存当前布局：", r(570.0, 470.0, 140.0, 14.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     let edt_frame = r(570.0, 486.0, 156.0, 30.0);
     c.fill_rounded(edt_frame, s(8.0), theme.surface_2);
     c.stroke_rounded(edt_frame, s(8.0), 1.0, theme.line_2);
     let save_r = r(732.0, 486.0, 72.0, 30.0);
-    draw_button(c, save_r, "保存", Some(Icon::Save), BtnStyle::Secondary, state.hover == Some(HitId::SaveProfile), state.pressed == Some(HitId::SaveProfile), false, false, state.fonts.small, theme);
+    draw_button(c, save_r, "保存", Some(Icon::Save), BtnStyle::Secondary, state.hover == Some(HitId::SaveProfile), state.pressed == Some(HitId::SaveProfile), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::SaveProfile, save_r));
 
-    // Secondary management row
-    let del_r = r(570.0, 526.0, 74.0, 28.0);
-    draw_button(c, del_r, "删除", Some(Icon::Trash), BtnStyle::Danger, state.hover == Some(HitId::DeleteProfile), state.pressed == Some(HitId::DeleteProfile), state.profiles.items.is_empty(), false, state.fonts.small, theme);
+    // Management row: Visual Editor ("编辑预设"), Delete, Reload
+    let edit_r = r(570.0, 526.0, 92.0, 28.0);
+    draw_button(c, edit_r, "编辑预设", Some(Icon::Edit), BtnStyle::Secondary, state.hover == Some(HitId::EditProfile), state.pressed == Some(HitId::EditProfile), state.profiles.items.is_empty(), false, state.fonts.small, scale, theme);
+    state.hit_rects.push((HitId::EditProfile, edit_r));
+
+    let del_r = r(668.0, 526.0, 65.0, 28.0);
+    draw_button(c, del_r, "删除", Some(Icon::Trash), BtnStyle::Danger, state.hover == Some(HitId::DeleteProfile), state.pressed == Some(HitId::DeleteProfile), state.profiles.items.is_empty(), false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::DeleteProfile, del_r));
 
-    let cfg_r = r(650.0, 526.0, 74.0, 28.0);
-    draw_button(c, cfg_r, "配置", Some(Icon::Folder), BtnStyle::Secondary, state.hover == Some(HitId::OpenConfig), state.pressed == Some(HitId::OpenConfig), false, false, state.fonts.small, theme);
-    state.hit_rects.push((HitId::OpenConfig, cfg_r));
-
-    let rel_r = r(730.0, 526.0, 74.0, 28.0);
-    draw_button(c, rel_r, "重载", Some(Icon::Refresh), BtnStyle::Secondary, state.hover == Some(HitId::ReloadConfig), state.pressed == Some(HitId::ReloadConfig), false, false, state.fonts.small, theme);
+    let rel_r = r(739.0, 526.0, 65.0, 28.0);
+    draw_button(c, rel_r, "重载", Some(Icon::Refresh), BtnStyle::Secondary, state.hover == Some(HitId::ReloadConfig), state.pressed == Some(HitId::ReloadConfig), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::ReloadConfig, rel_r));
 
-    c.draw_text("可在配置文件中设置全局快捷键", r(566.0, 558.0, 242.0, 18.0), state.fonts.small, theme.ink_3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("点击「编辑预设」可视化配置分辨率与快捷键", r(562.0, 558.0, 250.0, 18.0), state.fonts.small, theme.ink_3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// ---------------------------------------------------------------- Integrated Visual GUI Profile Editor
+
+fn paint_profile_editor(state: &mut GuiState, c: &Canvas, theme: &Theme) {
+    let scale = state.dpi as f32 / 96.0;
+    let s = |v: f32| v * scale;
+    let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
+
+    let card = r(20.0, 72.0, 800.0, 510.0);
+    c.draw_card_shadow(card, s(14.0), theme.shadow);
+    c.fill_rounded(card, s(14.0), theme.surface);
+    c.stroke_rounded(card, s(14.0), 1.0, theme.line);
+
+    let Some(ed) = state.editing_profile.as_ref() else {
+        return;
+    };
+    let key = ed.key.clone();
+    let title = chinese_profile_title(&key);
+    let hotkey = ed.draft.hotkey.clone();
+    let phys_mode = ed.draft.physical.mode;
+    let virt_len = ed.draft.virtual_displays.len();
+    let sel_v = ed.selected_virt;
+    let active_v = ed.draft.virtual_displays.get(sel_v).cloned();
+    let sw_primary_on = ed.sw_primary.on;
+
+    // Header bar
+    let back_r = r(36.0, 86.0, 132.0, 30.0);
+    draw_button(c, back_r, "返回场景工作台", Some(Icon::Back), BtnStyle::Secondary, state.hover == Some(HitId::EdBack), state.pressed == Some(HitId::EdBack), false, false, state.fonts.small, scale, theme);
+    state.hit_rects.push((HitId::EdBack, back_r));
+
+    c.draw_text(&format!("编辑场景预设：{title}（{key}）"), r(182.0, 86.0, 460.0, 30.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    let json_r = r(662.0, 86.0, 142.0, 30.0);
+    draw_button(c, json_r, "打开原始 JSON", Some(Icon::Folder), BtnStyle::Ghost, state.hover == Some(HitId::EdOpenJson), state.pressed == Some(HitId::EdOpenJson), false, false, state.fonts.small, scale, theme);
+    state.hit_rects.push((HitId::EdOpenJson, json_r));
+
+    c.draw_line(s(36.0), s(126.0), s(804.0), s(126.0), 1.0, theme.line);
+
+    // Row 1: Description + Global Hotkey pills
+    c.draw_text("场景描述", r(36.0, 142.0, 70.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let desc_fr = r(108.0, 138.0, 324.0, 32.0);
+    c.fill_rounded(desc_fr, s(8.0), theme.surface_2);
+    c.stroke_rounded(desc_fr, s(8.0), 1.0, theme.line_2);
+
+    c.draw_text("快捷键", r(448.0, 142.0, 56.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for (i, &(label, val)) in ED_HOTKEYS.iter().enumerate() {
+        let pr = r(508.0 + i as f32 * 60.0, 139.0, 55.0, 30.0);
+        let selected = hotkey.as_deref() == val;
+        draw_button(c, pr, label, None, if selected { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdHotkey(i)), state.pressed == Some(HitId::EdHotkey(i)), false, false, state.fonts.small, scale, theme);
+        state.hit_rects.push((HitId::EdHotkey(i), pr));
+    }
+
+    // Row 2: Physical Display Policy
+    c.draw_text("物理屏策略", r(36.0, 186.0, 78.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let phys_opts = [
+        ("保持物理屏不变", PhysicalMode::Keep, 128.0),
+        ("启用全部物理屏", PhysicalMode::EnableAll, 128.0),
+        ("关闭全部物理屏（仅虚拟屏）", PhysicalMode::DisableAll, 194.0),
+    ];
+    let mut px = 118.0;
+    for (i, (label, mode, w)) in phys_opts.iter().enumerate() {
+        let pr = r(px, 183.0, *w, 30.0);
+        let selected = phys_mode == *mode;
+        draw_button(c, pr, label, None, if selected { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdPhysMode(i)), state.pressed == Some(HitId::EdPhysMode(i)), false, false, state.fonts.small, scale, theme);
+        state.hit_rects.push((HitId::EdPhysMode(i), pr));
+        px += w + 8.0;
+    }
+    if phys_mode == PhysicalMode::Custom {
+        let cr = r(px, 183.0, 152.0, 30.0);
+        draw_button(c, cr, "保留自定义物理屏布局", None, BtnStyle::PillSelected, false, false, false, false, state.fonts.small, scale, theme);
+    }
+
+    c.draw_line(s(36.0), s(225.0), s(804.0), s(225.0), 1.0, theme.line);
+
+    // Section 2: Virtual Display Tabs + Add/Remove
+    c.draw_text("虚拟显示器", r(36.0, 240.0, 82.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let mut vx = 118.0;
+    for i in 0..virt_len {
+        let tr = r(vx, 237.0, 84.0, 30.0);
+        let sel = i == sel_v;
+        draw_button(c, tr, &format!("虚拟屏 {}", i + 1), None, if sel { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdVirtTab(i)), state.pressed == Some(HitId::EdVirtTab(i)), false, false, state.fonts.small, scale, theme);
+        state.hit_rects.push((HitId::EdVirtTab(i), tr));
+        vx += 90.0;
+    }
+    let add_vr = r(vx, 237.0, 102.0, 30.0);
+    let can_add_v = virt_len < 4;
+    draw_button(c, add_vr, "添加虚拟屏", Some(Icon::Plus), BtnStyle::Secondary, state.hover == Some(HitId::EdVirtAdd), state.pressed == Some(HitId::EdVirtAdd), !can_add_v, false, state.fonts.small, scale, theme);
+    if can_add_v {
+        state.hit_rects.push((HitId::EdVirtAdd, add_vr));
+    }
+    if virt_len > 0 {
+        let rm_vr = r(680.0, 237.0, 124.0, 30.0);
+        draw_button(c, rm_vr, "删除此虚拟屏", Some(Icon::Minus), BtnStyle::Danger, state.hover == Some(HitId::EdVirtRemove), state.pressed == Some(HitId::EdVirtRemove), false, false, state.fonts.small, scale, theme);
+        state.hit_rects.push((HitId::EdVirtRemove, rm_vr));
+    }
+
+    // Recessed parameter box
+    let panel = r(36.0, 279.0, 768.0, 232.0);
+    c.fill_rounded(panel, s(12.0), theme.surface_2);
+    c.stroke_rounded(panel, s(12.0), 1.0, theme.line);
+
+    if let Some(v) = active_v {
+        // Row 1: Resolution presets + Custom W x H
+        c.draw_text("分辨率", r(52.0, 300.0, 60.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        for (i, &(label, pw, ph)) in ED_RES_PRESETS.iter().enumerate() {
+            let pr = r(118.0 + i as f32 * 94.0, 297.0, 88.0, 30.0);
+            let sel = v.width == pw && v.height == ph;
+            draw_button(c, pr, label, None, if sel { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdResPreset(i)), state.pressed == Some(HitId::EdResPreset(i)), false, false, state.fonts.small, scale, theme);
+            state.hit_rects.push((HitId::EdResPreset(i), pr));
+        }
+        let wf = r(504.0, 297.0, 74.0, 30.0);
+        c.fill_rounded(wf, s(8.0), theme.surface_2);
+        c.stroke_rounded(wf, s(8.0), 1.0, theme.line_2);
+        c.draw_text("×", r(579.0, 297.0, 14.0, 30.0), state.fonts.body_bold, theme.ink_3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let hf = r(593.0, 297.0, 74.0, 30.0);
+        c.fill_rounded(hf, s(8.0), theme.surface_2);
+        c.stroke_rounded(hf, s(8.0), 1.0, theme.line_2);
+        c.draw_text("自定义像素", r(674.0, 300.0, 96.0, 24.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // Row 2: Refresh rate + Rotation
+        c.draw_text("刷新率", r(52.0, 344.0, 60.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        for (i, &hz) in ED_HZ_PRESETS.iter().enumerate() {
+            let pr = r(118.0 + i as f32 * 64.0, 341.0, 58.0, 30.0);
+            let sel = v.refresh_hz.unwrap_or(60) == hz;
+            draw_button(c, pr, &format!("{hz}Hz"), None, if sel { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdHzPreset(i)), state.pressed == Some(HitId::EdHzPreset(i)), false, false, state.fonts.small, scale, theme);
+            state.hit_rects.push((HitId::EdHzPreset(i), pr));
+        }
+
+        c.draw_text("旋转", r(404.0, 344.0, 44.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let rot_widths = [76.0, 76.0, 58.0, 58.0];
+        let mut rx = 452.0;
+        for (i, &(label, rot)) in ED_ROT_PRESETS.iter().enumerate() {
+            let rw = rot_widths[i];
+            let pr = r(rx, 341.0, rw, 30.0);
+            let sel = v.rotation == rot;
+            draw_button(c, pr, label, None, if sel { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdRotPreset(i)), state.pressed == Some(HitId::EdRotPreset(i)), false, false, state.fonts.small, scale, theme);
+            state.hit_rects.push((HitId::EdRotPreset(i), pr));
+            rx += rw + 6.0;
+        }
+
+        // Row 3: DPI Scale
+        c.draw_text("DPI 缩放", r(52.0, 388.0, 62.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        for (i, &(label, dpi_val)) in ED_DPI_PRESETS.iter().enumerate() {
+            let pr = r(118.0 + i as f32 * 68.0, 385.0, 62.0, 30.0);
+            let sel = v.dpi_scale == dpi_val;
+            draw_button(c, pr, label, None, if sel { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdDpiPreset(i)), state.pressed == Some(HitId::EdDpiPreset(i)), false, false, state.fonts.small, scale, theme);
+            state.hit_rects.push((HitId::EdDpiPreset(i), pr));
+        }
+
+        // Row 4: Relative Placement + Primary Toggle
+        c.draw_text("摆放位置", r(52.0, 432.0, 62.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let pl_widths = [60.0, 60.0, 60.0, 60.0, 82.0];
+        let mut plx = 118.0;
+        for (i, &(label, pl)) in ED_PLACE_PRESETS.iter().enumerate() {
+            let pw = pl_widths[i];
+            let pr = r(plx, 429.0, pw, 30.0);
+            let sel = v.placement == pl;
+            draw_button(c, pr, label, None, if sel { BtnStyle::PillSelected } else { BtnStyle::Secondary }, state.hover == Some(HitId::EdPlacePreset(i)), state.pressed == Some(HitId::EdPlacePreset(i)), false, false, state.fonts.small, scale, theme);
+            state.hit_rects.push((HitId::EdPlacePreset(i), pr));
+            plx += pw + 6.0;
+        }
+
+        c.draw_text("设为主屏", r(552.0, 432.0, 68.0, 24.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let sw_r = r(626.0, 429.0, 56.0, 30.0);
+        ToggleSwitch::new(sw_primary_on).draw(c, sw_r, false, scale, theme);
+        state.hit_rects.push((HitId::EdTogglePrimary, sw_r));
+
+        // Row 5: Live readable summary
+        let pl_txt = match v.placement {
+            Placement::Relative { relative: RelativeEdge::Right } => "主屏右侧",
+            Placement::Relative { relative: RelativeEdge::Left } => "主屏左侧",
+            Placement::Relative { relative: RelativeEdge::Above } => "主屏上方",
+            Placement::Relative { relative: RelativeEdge::Below } => "主屏下方",
+            Placement::Absolute { .. } => "坐标原点 (0,0)",
+        };
+        let dpi_txt = v.dpi_scale.map(|d| format!("{d}%")).unwrap_or_else(|| "自动".into());
+        let sum = format!(
+            "当前虚拟屏 {} 预览：{}×{} @ {}Hz · 旋转 {}° · 缩放 {} · 位置：{}{} ",
+            sel_v + 1,
+            v.width,
+            v.height,
+            v.refresh_hz.unwrap_or(60),
+            v.rotation,
+            dpi_txt,
+            pl_txt,
+            if v.primary { " · 设为主屏" } else { "" }
+        );
+        c.draw_text(&sum, r(52.0, 474.0, 736.0, 24.0), state.fonts.small, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        c.draw_text(
+            "当前场景不含虚拟显示器（纯物理屏模式）。\n如需添加扩展屏或调试屏，请点击上方「+ 添加虚拟屏」。",
+            panel.inset(s(24.0)),
+            state.fonts.body,
+            theme.ink_2,
+            DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+        );
+    }
+
+    // Bottom action bar
+    c.draw_text("保存时自动校验防黑屏规则并原子写入配置文件", r(36.0, 534.0, 380.0, 24.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    let cancel_r = r(492.0, 528.0, 76.0, 36.0);
+    draw_button(c, cancel_r, "取消", None, BtnStyle::Secondary, state.hover == Some(HitId::EdBack), state.pressed == Some(HitId::EdBack), false, false, state.fonts.body, scale, theme);
+    state.hit_rects.push((HitId::EdBack, cancel_r));
+
+    let save_r = r(576.0, 528.0, 100.0, 36.0);
+    draw_button(c, save_r, "保存修改", Some(Icon::Save), BtnStyle::Secondary, state.hover == Some(HitId::EdSave), state.pressed == Some(HitId::EdSave), false, false, state.fonts.body_bold, scale, theme);
+    state.hit_rects.push((HitId::EdSave, save_r));
+
+    let apply_r = r(684.0, 528.0, 120.0, 36.0);
+    draw_button(c, apply_r, "保存并应用", Some(Icon::Check), BtnStyle::Primary, state.hover == Some(HitId::EdSaveAndApply), state.pressed == Some(HitId::EdSaveAndApply), false, false, state.fonts.body_bold, scale, theme);
+    state.hit_rects.push((HitId::EdSaveAndApply, apply_r));
 }
 
 fn draw_topology_canvas(c: &Canvas, area: Rect, displays: &[DisplayInfo], fonts: &Fonts, dpi: i32, theme: &Theme) {
     let s = |v: f32| v * dpi as f32 / 96.0;
-    // Calm, clean recessed surface — no distracting dot grid noise
     c.fill_rounded(area, s(12.0), theme.surface_2);
     c.stroke_rounded(area, s(12.0), 1.0, theme.line);
 
@@ -1205,88 +1857,133 @@ fn paint_tab_custom_modes(state: &mut GuiState, c: &Canvas, theme: &Theme) {
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
 
-    let left_card = r(20.0, 74.0, 444.0, 508.0);
+    // Top Guide / High-Visibility Refresh Alert Banner (y: 72..120, h: 48)
+    let banner = r(20.0, 72.0, 800.0, 48.0);
+    if let Some(ref alert_msg) = state.mode_pending_refresh {
+        c.fill_rounded(banner, s(12.0), theme.warn_soft);
+        c.stroke_rounded(banner, s(12.0), 1.8, theme.warn);
+        c.fill_circle(banner.x + s(18.0), banner.y + banner.h * 0.5, s(5.0), theme.warn);
+
+        let show_replug = state.status.virtual_count > 0;
+        let text_w = if show_replug { s(520.0) } else { s(640.0) };
+        c.draw_text(
+            alert_msg,
+            Rect::new(banner.x + s(32.0), banner.y + s(4.0), text_w, banner.h - s(8.0)),
+            state.fonts.body_bold,
+            theme.warn,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let ref_btn = Rect::new(
+            banner.right() - if show_replug { s(238.0) } else { s(120.0) },
+            banner.y + s(8.0),
+            s(110.0),
+            s(32.0),
+        );
+        draw_button(c, ref_btn, "立即刷新槽位", Some(Icon::Refresh), BtnStyle::Primary, state.hover == Some(HitId::ModeBannerRefresh), state.pressed == Some(HitId::ModeBannerRefresh), false, false, state.fonts.small, scale, theme);
+        state.hit_rects.push((HitId::ModeBannerRefresh, ref_btn));
+
+        if show_replug {
+            let rep_btn = Rect::new(banner.right() - s(122.0), banner.y + s(8.0), s(112.0), s(32.0));
+            draw_button(c, rep_btn, "重插虚拟屏生效", Some(Icon::Monitor), BtnStyle::Secondary, state.hover == Some(HitId::ModeBannerReplug), state.pressed == Some(HitId::ModeBannerReplug), false, false, state.fonts.small, scale, theme);
+            state.hit_rects.push((HitId::ModeBannerReplug, rep_btn));
+        }
+    } else {
+        c.fill_rounded(banner, s(12.0), theme.accent_soft);
+        c.stroke_rounded(banner, s(12.0), 1.0, theme.accent.with_alpha(90));
+        c.draw_text(
+            "使用步骤：① 左侧点击选中槽位  →  ② 右侧选模板或输入宽高/刷新率  →  ③ 点「写入槽位」管理员授权后，点「刷新」并重插虚拟屏生效",
+            banner.inset(s(12.0)),
+            state.fonts.small,
+            theme.accent,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    // Left Card: 5 Custom Mode Slots (y: 132..582, h: 450)
+    let left_card = r(20.0, 132.0, 444.0, 450.0);
     c.draw_card_shadow(left_card, s(14.0), theme.shadow);
     c.fill_rounded(left_card, s(14.0), theme.surface);
     c.stroke_rounded(left_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("自定义分辨率槽位（共 5 组）", r(36.0, 88.0, 280.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.draw_text(r"注册表路径：HKLM\SOFTWARE\Parsec\vdd", r(36.0, 114.0, 400.0, 18.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("自定义分辨率槽位（共 5 组）", r(36.0, 144.0, 280.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text(r"注册表：HKLM\SOFTWARE\Parsec\vdd", r(36.0, 168.0, 400.0, 18.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     for slot in 0..5u8 {
-        let row = r(36.0, 146.0 + slot as f32 * 82.0, 412.0, 70.0);
+        let row = r(36.0, 196.0 + slot as f32 * 74.0, 412.0, 66.0);
         let selected = state.selected_slot == slot;
         let hovered = state.hover == Some(HitId::ModeSlot(slot));
         let mode = state.custom_modes[slot as usize];
 
-        c.fill_rounded(row, s(12.0), if selected { theme.accent_soft } else { theme.surface_2 });
+        c.fill_rounded(row, s(11.0), if selected { theme.accent_soft } else { theme.surface_2 });
         c.stroke_rounded(
             row,
-            s(12.0),
+            s(11.0),
             if selected { 1.8 } else { 1.0 },
             if selected { theme.accent } else if hovered { theme.line_2 } else { theme.line },
         );
 
-        let pill = Rect::new(row.x + s(14.0), row.y + (row.h - s(28.0)) * 0.5, s(68.0), s(28.0));
+        let pill = Rect::new(row.x + s(12.0), row.y + (row.h - s(26.0)) * 0.5, s(64.0), s(26.0));
         c.fill_rounded(pill, s(8.0), if mode.is_some() { theme.mint_soft } else { theme.surface });
         c.draw_text(&format!("槽位 {slot}"), pill, state.fonts.body_bold, if mode.is_some() { theme.mint } else { theme.ink_3 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         match mode {
             Some(m) => {
-                c.draw_text(&format!("{} × {}", m.width, m.height), Rect::new(pill.right() + s(14.0), row.y + s(12.0), s(200.0), s(22.0)), state.fonts.mono_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                c.draw_text(&format!("刷新率 {} Hz · 已写入注册表", m.hz), Rect::new(pill.right() + s(14.0), row.y + s(38.0), s(260.0), s(18.0)), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                c.draw_text(&format!("{} × {}", m.width, m.height), Rect::new(pill.right() + s(12.0), row.y + s(10.0), s(200.0), s(22.0)), state.fonts.mono_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                c.draw_text(&format!("刷新率 {} Hz · 已写入注册表", m.hz), Rect::new(pill.right() + s(12.0), row.y + s(35.0), s(260.0), s(18.0)), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
             None => {
-                c.draw_text("空闲槽位", Rect::new(pill.right() + s(14.0), row.y + s(12.0), s(160.0), s(22.0)), state.fonts.body_bold, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                c.draw_text("点击选中后，在右侧填入分辨率并写入", Rect::new(pill.right() + s(14.0), row.y + s(38.0), s(280.0), s(18.0)), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                c.draw_text("空闲槽位", Rect::new(pill.right() + s(12.0), row.y + s(10.0), s(160.0), s(22.0)), state.fonts.body_bold, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                c.draw_text("点击选中后，在右侧选择模板或填入分辨率", Rect::new(pill.right() + s(12.0), row.y + s(35.0), s(290.0), s(18.0)), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
         }
         state.hit_rects.push((HitId::ModeSlot(slot), row));
     }
 
-    let right_card = r(478.0, 74.0, 342.0, 508.0);
+    // Right Card: Slot Editor (y: 132..582, h: 450)
+    let right_card = r(478.0, 132.0, 342.0, 450.0);
     c.draw_card_shadow(right_card, s(14.0), theme.shadow);
     c.fill_rounded(right_card, s(14.0), theme.surface);
     c.stroke_rounded(right_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text(&format!("编辑槽位 {}", state.selected_slot), r(498.0, 88.0, 200.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.draw_text("常用分辨率模板（点击一键填入）", r(498.0, 122.0, 300.0, 18.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text(&format!("编辑槽位 {}", state.selected_slot), r(498.0, 144.0, 200.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("常用分辨率模板（点击一键填入下方输入框）", r(498.0, 168.0, 304.0, 18.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     for (i, &(label, w, h, hz)) in MODE_PRESETS.iter().enumerate() {
         let col = (i % 2) as f32;
         let row_i = (i / 2) as f32;
-        let pr = r(498.0 + col * 154.0, 148.0 + row_i * 64.0, 146.0, 54.0);
+        let pr = r(498.0 + col * 154.0, 194.0 + row_i * 58.0, 146.0, 50.0);
         let hov = state.hover == Some(HitId::ModePreset(i));
         c.fill_rounded(pr, s(10.0), if hov { theme.accent_soft } else { theme.surface_2 });
         c.stroke_rounded(pr, s(10.0), 1.0, if hov { theme.accent } else { theme.line });
-        c.draw_text(label, Rect::new(pr.x + s(10.0), pr.y + s(7.0), pr.w - s(20.0), s(18.0)), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        c.draw_text(&format!("{w}×{h} @{hz}Hz"), Rect::new(pr.x + s(10.0), pr.y + s(28.0), pr.w - s(20.0), s(18.0)), state.fonts.mono, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        c.draw_text(label, Rect::new(pr.x + s(10.0), pr.y + s(6.0), pr.w - s(20.0), s(18.0)), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        c.draw_text(&format!("{w}×{h} @{hz}Hz"), Rect::new(pr.x + s(10.0), pr.y + s(26.0), pr.w - s(20.0), s(18.0)), state.fonts.mono, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         state.hit_rects.push((HitId::ModePreset(i), pr));
     }
 
-    c.draw_line(s(498.0), s(292.0), s(800.0), s(292.0), 1.0, theme.line);
-    c.draw_text("宽（像素）", r(504.0, 308.0, 96.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.draw_text("高（像素）", r(606.0, 308.0, 96.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.draw_text("刷新率 (Hz)", r(708.0, 308.0, 96.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_line(s(498.0), s(314.0), s(800.0), s(314.0), 1.0, theme.line);
+    c.draw_text("宽（像素）", r(504.0, 324.0, 96.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("高（像素）", r(606.0, 324.0, 96.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("刷新率 (Hz)", r(708.0, 324.0, 96.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     for (x, w) in [(504.0, 96.0), (606.0, 96.0), (708.0, 88.0)] {
-        let fr = r(x, 336.0, w, 36.0);
+        let fr = r(x, 344.0, w, 34.0);
         c.fill_rounded(fr, s(8.0), theme.surface_2);
         c.stroke_rounded(fr, s(8.0), 1.0, theme.line_2);
     }
 
-    let set_r = r(498.0, 394.0, 302.0, 38.0);
-    draw_button(c, set_r, "写入当前槽位（需管理员权限）", Some(Icon::Save), BtnStyle::Primary, state.hover == Some(HitId::ModeSet), state.pressed == Some(HitId::ModeSet), false, false, state.fonts.body_bold, theme);
+    let set_r = r(498.0, 392.0, 302.0, 38.0);
+    draw_button(c, set_r, &format!("写入槽位 {}（需管理员授权）", state.selected_slot), Some(Icon::Save), BtnStyle::Primary, state.hover == Some(HitId::ModeSet), state.pressed == Some(HitId::ModeSet), false, false, state.fonts.body_bold, scale, theme);
     state.hit_rects.push((HitId::ModeSet, set_r));
 
-    let rm_r = r(498.0, 442.0, 302.0, 34.0);
-    draw_button(c, rm_r, "清除当前槽位（需管理员权限）", Some(Icon::Trash), BtnStyle::Danger, state.hover == Some(HitId::ModeRemove), state.pressed == Some(HitId::ModeRemove), false, false, state.fonts.small, theme);
+    let rm_r = r(498.0, 440.0, 302.0, 32.0);
+    draw_button(c, rm_r, &format!("清除槽位 {}（需管理员授权）", state.selected_slot), Some(Icon::Trash), BtnStyle::Danger, state.hover == Some(HitId::ModeRemove), state.pressed == Some(HitId::ModeRemove), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::ModeRemove, rm_r));
 
-    let tip_r = r(498.0, 492.0, 302.0, 74.0);
+    let tip_r = r(498.0, 484.0, 302.0, 82.0);
     c.fill_rounded(tip_r, s(10.0), theme.surface_2);
     c.draw_text(
-        "说明：Parsec 驱动最多读取 5 组自定义分辨率。\n写入系统注册表需要管理员授权，修改完成后\n重新插拔虚拟屏即可在显示设置中选用。",
+        "何时需要用它？\n驱动默认仅自带 1080p/2K/4K。如需平板 2560×1600\n或带鱼屏等特殊规格，写入并重插虚拟屏即可选用。",
         tip_r.inset(s(10.0)),
         state.fonts.small,
         theme.ink_2,
@@ -1301,7 +1998,7 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, theme: &Theme) {
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
 
-    // Top Status & 30-Segment Health Bar Card
+    // Top Status & 30-Segment Health Bar Card (DPI-scaled, zero clipping!)
     let drv_ok = state.status.driver_version.is_some();
     let headline = match &state.status.driver_version {
         Some(v) => format!("Parsec 虚拟显示驱动 {v} · 运行正常"),
@@ -1318,7 +2015,7 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, theme: &Theme) {
     };
     state.uptime.draw(
         c,
-        r(20.0, 74.0, 800.0, 174.0),
+        r(20.0, 72.0, 800.0, 174.0),
         drv_ok,
         &headline,
         &subline,
@@ -1326,18 +2023,19 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, theme: &Theme) {
         state.fonts.section,
         state.fonts.small,
         state.fonts.mono_bold,
+        scale,
         theme,
     );
 
     // Lower Left: Autostart & Session 0 Service Switches
-    let sw_card = r(20.0, 264.0, 392.0, 318.0);
+    let sw_card = r(20.0, 260.0, 392.0, 322.0);
     c.draw_card_shadow(sw_card, s(14.0), theme.shadow);
     c.fill_rounded(sw_card, s(14.0), theme.surface);
     c.stroke_rounded(sw_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("系统驻留与后台保活", r(36.0, 278.0, 240.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("系统驻留与后台保活", r(36.0, 274.0, 240.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    let row1 = r(36.0, 314.0, 360.0, 110.0);
+    let row1 = r(36.0, 310.0, 360.0, 112.0);
     c.fill_rounded(row1, s(12.0), theme.surface_2);
     c.stroke_rounded(row1, s(12.0), 1.0, theme.line);
     c.draw_text("开机自动启动", Rect::new(row1.x + s(16.0), row1.y + s(18.0), s(210.0), s(22.0)), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1348,10 +2046,10 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, theme: &Theme) {
     };
     c.draw_text(auto_sub, Rect::new(row1.x + s(16.0), row1.y + s(46.0), s(242.0), s(46.0)), state.fonts.small, if state.sw_autostart.on { theme.mint } else { theme.ink_2 }, DT_LEFT | DT_WORDBREAK);
     let sw1_r = Rect::new(row1.right() - s(76.0), row1.y + (row1.h - s(32.0)) * 0.5, s(60.0), s(32.0));
-    state.sw_autostart.draw(c, sw1_r, state.focus == FocusZone::SwitchAutostart, theme);
+    state.sw_autostart.draw(c, sw1_r, state.focus == FocusZone::SwitchAutostart, scale, theme);
     state.hit_rects.push((HitId::SwitchAutostart, sw1_r));
 
-    let row2 = r(36.0, 440.0, 360.0, 124.0);
+    let row2 = r(36.0, 438.0, 360.0, 126.0);
     c.fill_rounded(row2, s(12.0), theme.surface_2);
     c.stroke_rounded(row2, s(12.0), 1.0, theme.line);
     c.draw_text("后台保活服务（锁屏不断屏）", Rect::new(row2.x + s(16.0), row2.y + s(16.0), s(230.0), s(22.0)), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1359,39 +2057,39 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, theme: &Theme) {
         "当前状态：{}\n在系统会话 0 维持驱动心跳，锁屏或注销时远控不黑屏。\n切换开关将弹出管理员授权安装或卸载服务。",
         state.service_state
     );
-    c.draw_text(&svc_sub, Rect::new(row2.x + s(16.0), row2.y + s(42.0), s(246.0), s(72.0)), state.fonts.small, if state.sw_service.on { theme.mint } else { theme.ink_2 }, DT_LEFT | DT_WORDBREAK);
+    c.draw_text(&svc_sub, Rect::new(row2.x + s(16.0), row2.y + s(42.0), s(246.0), s(74.0)), state.fonts.small, if state.sw_service.on { theme.mint } else { theme.ink_2 }, DT_LEFT | DT_WORDBREAK);
     let sw2_r = Rect::new(row2.right() - s(76.0), row2.y + (row2.h - s(32.0)) * 0.5, s(60.0), s(32.0));
-    state.sw_service.draw(c, sw2_r, state.focus == FocusZone::SwitchService, theme);
+    state.sw_service.draw(c, sw2_r, state.focus == FocusZone::SwitchService, scale, theme);
     state.hit_rects.push((HitId::SwitchService, sw2_r));
 
     // Lower Right: Sunshine / Moonlight Stream Hook Commands
-    let hook_card = r(426.0, 264.0, 394.0, 318.0);
+    let hook_card = r(426.0, 260.0, 394.0, 322.0);
     c.draw_card_shadow(hook_card, s(14.0), theme.shadow);
     c.fill_rounded(hook_card, s(14.0), theme.surface);
     c.stroke_rounded(hook_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("Sunshine / Moonlight 串流联动", r(444.0, 278.0, 340.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.draw_text("复制到串流软件的应用钩子中，自动切换单虚拟屏：", r(444.0, 304.0, 360.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("Sunshine / Moonlight 串流联动", r(444.0, 274.0, 340.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("复制到串流软件的应用钩子中，自动切换单虚拟屏：", r(444.0, 300.0, 360.0, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    c.draw_text("串流启动前执行（切单虚拟屏并关闭物理屏）", r(444.0, 330.0, 340.0, 18.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let do_box = r(444.0, 352.0, 290.0, 38.0);
+    c.draw_text("串流启动前执行（切单虚拟屏并关闭物理屏）", r(444.0, 326.0, 340.0, 18.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let do_box = r(444.0, 348.0, 290.0, 38.0);
     c.fill_rounded(do_box, s(9.0), theme.surface_2);
     c.stroke_rounded(do_box, s(9.0), 1.0, theme.line);
     c.draw_text("vdisplay-lite.exe profile stream-only", Rect::new(do_box.x + s(8.0), do_box.y, do_box.w - s(16.0), do_box.h), state.fonts.mono, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let copy1 = r(740.0, 352.0, 62.0, 38.0);
-    draw_button(c, copy1, "复制", Some(Icon::Copy), BtnStyle::Secondary, state.hover == Some(HitId::CopyDoCmd), state.pressed == Some(HitId::CopyDoCmd), false, false, state.fonts.small, theme);
+    let copy1 = r(740.0, 348.0, 62.0, 38.0);
+    draw_button(c, copy1, "复制", Some(Icon::Copy), BtnStyle::Secondary, state.hover == Some(HitId::CopyDoCmd), state.pressed == Some(HitId::CopyDoCmd), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::CopyDoCmd, copy1));
 
-    c.draw_text("串流退出后执行（无损恢复物理显示器）", r(444.0, 404.0, 340.0, 18.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let undo_box = r(444.0, 426.0, 290.0, 38.0);
+    c.draw_text("串流退出后执行（无损恢复物理显示器）", r(444.0, 400.0, 340.0, 18.0), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let undo_box = r(444.0, 422.0, 290.0, 38.0);
     c.fill_rounded(undo_box, s(9.0), theme.surface_2);
     c.stroke_rounded(undo_box, s(9.0), 1.0, theme.line);
     c.draw_text("vdisplay-lite.exe profile desktop", Rect::new(undo_box.x + s(8.0), undo_box.y, undo_box.w - s(16.0), undo_box.h), state.fonts.mono, theme.mint, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let copy2 = r(740.0, 426.0, 62.0, 38.0);
-    draw_button(c, copy2, "复制", Some(Icon::Copy), BtnStyle::Secondary, state.hover == Some(HitId::CopyUndoCmd), state.pressed == Some(HitId::CopyUndoCmd), false, false, state.fonts.small, theme);
+    let copy2 = r(740.0, 422.0, 62.0, 38.0);
+    draw_button(c, copy2, "复制", Some(Icon::Copy), BtnStyle::Secondary, state.hover == Some(HitId::CopyUndoCmd), state.pressed == Some(HitId::CopyUndoCmd), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::CopyUndoCmd, copy2));
 
-    let note = r(444.0, 478.0, 358.0, 88.0);
+    let note = r(444.0, 476.0, 358.0, 88.0);
     c.fill_rounded(note, s(10.0), theme.surface_2);
     c.draw_text(
         "说明：点击「复制」会自动填入本程序完整绝对路径。\n只要托盘或后台服务处于运行状态，串流钩子命令会通过\n本地管道即时切换并退出，结束串流后原样还原物理高刷。",

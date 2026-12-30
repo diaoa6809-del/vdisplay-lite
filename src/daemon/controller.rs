@@ -344,6 +344,13 @@ impl Controller {
         Ok(format!("已删除场景预设「{name}」"))
     }
 
+    pub fn upsert_profile(&mut self, name: &str, prof: profile::Profile) -> Result<String, String> {
+        prof.validate().map_err(|e| e.to_string())?;
+        self.config.profiles.insert(name.to_string(), prof);
+        profile::save_atomic(&self.config_path, &self.config).map_err(|e| e.to_string())?;
+        Ok(format!("已保存预设「{name}」"))
+    }
+
     /// Ensure at least one physical monitor is active (anti-blackout safety before unplugging all virtuals).
     fn ensure_physical_active(&self) {
         let has_active_phys = topology::active_displays()

@@ -327,6 +327,8 @@ pub enum Icon {
     Log,
     Minimize,
     Power,
+    Edit,
+    Back,
 }
 
 pub fn draw_icon(c: &Canvas, icon: Icon, cx: f32, cy: f32, size: f32, stroke: f32, color: Argb) {
@@ -423,6 +425,18 @@ pub fn draw_icon(c: &Canvas, icon: Icon, cx: f32, cy: f32, size: f32, stroke: f3
         Icon::Power => {
             c.draw_line(x(12.0), y(4.0), x(12.0), y(11.5), stroke, color);
             c.stroke_circle(cx, cy + 1.0 * u, 6.8 * u, stroke, color);
+        }
+        Icon::Edit => {
+            c.draw_line(x(15.5), y(4.5), x(19.5), y(8.5), stroke, color);
+            c.draw_line(x(15.5), y(4.5), x(5.5), y(14.5), stroke, color);
+            c.draw_line(x(19.5), y(8.5), x(9.5), y(18.5), stroke, color);
+            c.draw_line(x(5.5), y(14.5), x(4.5), y(19.5), stroke, color);
+            c.draw_line(x(4.5), y(19.5), x(9.5), y(18.5), stroke, color);
+        }
+        Icon::Back => {
+            c.draw_line(x(19.0), y(12.0), x(5.5), y(12.0), stroke, color);
+            c.draw_line(x(11.0), y(6.5), x(5.5), y(12.0), stroke, color);
+            c.draw_line(x(11.0), y(17.5), x(5.5), y(12.0), stroke, color);
         }
     }
 }
