@@ -1,5 +1,7 @@
 //! vdisplay-lite — lightweight Windows virtual display & multi-monitor profile manager.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 #[macro_use]
 mod log;
 mod daemon;
@@ -21,8 +23,8 @@ use std::{mem, ptr};
 
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
-    FlushConsoleInputBuffer, GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW,
-    STD_INPUT_HANDLE, SetConsoleCtrlHandler,
+    ATTACH_PARENT_PROCESS, AttachConsole, FlushConsoleInputBuffer, GetNumberOfConsoleInputEvents, GetStdHandle,
+    INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
 
@@ -117,6 +119,14 @@ fn main() -> ExitCode {
     let cfg_path = config_path.unwrap_or_else(profile::default_config_path);
     let cmd = args.first().map(String::as_str).unwrap_or("--gui");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    // Because this binary uses `windows_subsystem = "windows"` (zero console flash on GUI launch),
+    // attach to the parent terminal when invoked with a CLI command so stdout/stderr print normally.
+    if !matches!(cmd, "--gui" | "gui" | "--tray" | "tray" | "--service") {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 
     let code = match cmd {
         "--gui" | "gui" => cmd_tray(rest, cfg_path, true),
