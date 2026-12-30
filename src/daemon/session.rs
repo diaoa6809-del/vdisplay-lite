@@ -109,14 +109,15 @@ impl Session {
 
     /// One heartbeat step: ping, or attempt recovery when disconnected.
     /// Does zero work when no virtual displays are desired or active.
-    pub fn tick(&mut self) {
+    /// Returns `true` if a disconnect -> reconnect recovery just finished restoring displays.
+    pub fn tick(&mut self) -> bool {
         if self.desired == 0 && self.active.is_empty() {
-            return;
+            return false;
         }
         let now = Instant::now();
         if !self.driver.is_open() {
             if !self.backoff.ready(now) {
-                return;
+                return false;
             }
             match self.driver.open() {
                 Ok(()) => {
@@ -126,6 +127,7 @@ impl Session {
                         Ok(()) => {
                             log_info!("driver reconnected, {} display(s) restored", self.active.len());
                             self.backoff.reset();
+                            return true;
                         }
                         Err(e) => self.on_failure(now, e),
                     }
@@ -139,12 +141,32 @@ impl Session {
                     );
                 }
             }
-            return;
+            return false;
         }
         self.stats.pings += 1;
         if let Err(e) = self.driver.ping() {
             self.on_failure(now, e);
         }
+        false
+    }
+
+    /// Force-verify / re-open the driver handle after system sleep/resume or device reset.
+    /// Returns `true` if displays had to be re-plugged.
+    pub fn recover_after_resume(&mut self) -> Result<bool, DriverError> {
+        if self.desired == 0 {
+            return Ok(false);
+        }
+        if self.driver.is_open() && self.driver.ping().is_ok() && self.active.len() == self.desired {
+            return Ok(false);
+        }
+        self.driver.close();
+        self.active.clear();
+        self.backoff.reset();
+        self.driver.open()?;
+        self.stats.reconnects += 1;
+        self.reconcile()?;
+        log_info!("post-resume recovery restored {} virtual display(s)", self.active.len());
+        Ok(true)
     }
 
     fn on_failure(&mut self, now: Instant, e: DriverError) {
@@ -272,5 +294,22 @@ mod tests {
         let mut last = Duration::ZERO;
         for _ in 0..10 { last = b.fail(now); }
         assert_eq!(last, BACKOFF_MAX);
+    }
+
+    #[test]
+    fn recover_after_resume_replugs_when_handle_stale() {
+        let (mut s, st) = session();
+        s.start().unwrap();
+        s.set_desired(2).unwrap();
+        // Simulate sleep invalidating the kernel handle
+        st.lock().unwrap().fail_ping = true;
+        assert!(s.recover_after_resume().unwrap());
+        assert_eq!(st.lock().unwrap().plugged.len(), 2);
+        assert_eq!(s.stats().reconnects, 1);
+
+        // When handle is healthy, resume check is a no-op
+        st.lock().unwrap().fail_ping = false;
+        assert!(!s.recover_after_resume().unwrap());
+        assert_eq!(s.stats().reconnects, 1);
     }
 }

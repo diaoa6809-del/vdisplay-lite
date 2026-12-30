@@ -4,6 +4,7 @@
 //! `TopologySnapshot` (restore-to-physical safety net), and IPC commands.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,10 +20,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Controller {
     mode_label: &'static str,
+    /// True in Session 0 Windows Service mode (driver + heartbeat only; CCD topology runs in Session 1).
+    session0_only: bool,
     config_path: PathBuf,
     config: ProfileConfig,
     session: Arc<Mutex<Session>>,
     heartbeat: Heartbeat,
+    /// Set by heartbeat thread when a driver disconnect -> reconnect occurred so topology can reconcile.
+    needs_reapply: Arc<AtomicBool>,
     driver_version: Option<String>,
     /// Captured right before transitioning from 0 -> N virtual displays so returning to
     /// `desktop` / shutting down restores the exact physical layout & DPI.
@@ -33,6 +38,7 @@ pub struct Controller {
 
 impl Controller {
     pub fn new(mode_label: &'static str, config_path: PathBuf, ping_ms: u32) -> Result<Self, String> {
+        let session0_only = mode_label == "service";
         let config = profile::load_or_init(&config_path).map_err(|e| e.to_string())?;
 
         // Probe driver version once without failing startup if driver is missing/disabled.
@@ -45,9 +51,15 @@ impl Controller {
         }
 
         let session = Arc::new(Mutex::new(Session::new(Box::new(ParsecVdd::new()))));
+        let needs_reapply = Arc::new(AtomicBool::new(false));
         let hb_session = session.clone();
-        let heartbeat = Heartbeat::spawn(ping_ms, move || hb_session.lock().unwrap().tick())
-            .map_err(|e| format!("failed to start heartbeat thread: {e}"))?;
+        let hb_flag = needs_reapply.clone();
+        let heartbeat = Heartbeat::spawn(ping_ms, move || {
+            if hb_session.lock().unwrap().tick() {
+                hb_flag.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|e| format!("failed to start heartbeat thread: {e}"))?;
 
         let active_profile = if config.profiles.contains_key("desktop") {
             Some("desktop".into())
@@ -57,15 +69,66 @@ impl Controller {
 
         Ok(Self {
             mode_label,
+            session0_only,
             config_path,
             config,
             session,
             heartbeat,
+            needs_reapply,
             driver_version,
             pre_virtual_snapshot: None,
             active_profile,
             stopped: false,
         })
+    }
+
+    /// Take and clear the flag set when heartbeat self-healed a driver disconnect.
+    pub fn take_needs_reapply(&self) -> bool {
+        self.needs_reapply.swap(false, Ordering::AcqRel)
+    }
+
+    /// Set exact virtual display count directly (used by Session 0 Service & remote Tray/CLI).
+    pub fn set_virtual_count(&mut self, count: usize) -> Result<String, String> {
+        self.session.lock().unwrap().set_desired(count).map_err(|e| e.to_string())?;
+        Ok(format!("virtual displays: {count}"))
+    }
+
+    /// Re-verify driver handle and restore displays/profile after sleep/hibernate resume.
+    pub fn on_power_resume(&mut self) {
+        log_info!("system resumed from sleep/hibernate; verifying virtual displays...");
+        match self.session.lock().unwrap().recover_after_resume() {
+            Ok(replugged) => {
+                if replugged {
+                    log_info!("virtual displays re-plugged after resume");
+                }
+            }
+            Err(e) => log_warn!("post-resume driver recovery failed: {e} (heartbeat backoff will keep retrying)"),
+        }
+        if !self.session0_only {
+            self.reconcile_active_profile("power resume");
+        }
+    }
+
+    /// Check health after WM_DEVICECHANGE or heartbeat driver reconnection.
+    pub fn reconcile_active_profile(&mut self, reason: &str) {
+        if self.session0_only {
+            return;
+        }
+        let Some(name) = self.active_profile.clone() else { return };
+        let desired = self.session.lock().unwrap().desired();
+        if desired == 0 {
+            return;
+        }
+        let actual_v = topology::active_displays()
+            .map(|list| list.iter().filter(|d| d.is_parsec).count())
+            .unwrap_or(0);
+        if actual_v == desired && !self.take_needs_reapply() {
+            return;
+        }
+        log_info!("re-applying profile '{name}' ({reason}; active virtual={actual_v}, desired={desired})");
+        if let Err(e) = self.apply_profile(&name) {
+            log_warn!("re-apply profile '{name}' after {reason} failed: {e}");
+        }
     }
 
     pub fn config(&self) -> &ProfileConfig {
@@ -74,14 +137,6 @@ impl Controller {
 
     pub fn config_path(&self) -> &PathBuf {
         &self.config_path
-    }
-
-    pub fn active_profile(&self) -> Option<&str> {
-        self.active_profile.as_deref()
-    }
-
-    pub fn virtual_count(&self) -> usize {
-        self.session.lock().unwrap().active().len()
     }
 
     pub fn status(&mut self) -> DaemonStatus {
@@ -301,26 +356,82 @@ impl Controller {
                 let st = self.status();
                 IpcResponse::with_status("ok", st)
             }
-            IpcRequest::ApplyProfile { name } => match self.apply_profile(&name) {
+            IpcRequest::SetVirtualCount { count } => match self.set_virtual_count(count) {
                 Ok(m) => IpcResponse::ok(m),
                 Err(e) => IpcResponse::err(e),
             },
-            IpcRequest::SaveProfile { name, description } => match self.save_current_profile(&name, description) {
-                Ok(m) => IpcResponse::ok(m),
-                Err(e) => IpcResponse::err(e),
-            },
+            IpcRequest::SetActiveProfile { name } => {
+                self.active_profile = name;
+                IpcResponse::ok("updated active profile")
+            }
+            IpcRequest::ApplyProfile { name } => {
+                if self.session0_only {
+                    // Session 0 cannot call CCD SetDisplayConfig; plug/unplug the right count and
+                    // let the Session 1 caller apply topology.
+                    if let Ok(fresh) = profile::load_or_init(&self.config_path) {
+                        self.config = fresh;
+                    }
+                    let Some(prof) = self.config.profiles.get(&name).cloned() else {
+                        return IpcResponse::err(format!("profile '{name}' not found"));
+                    };
+                    match self.set_virtual_count(prof.virtual_displays.len()) {
+                        Ok(m) => {
+                            self.active_profile = Some(name);
+                            IpcResponse::ok(m)
+                        }
+                        Err(e) => IpcResponse::err(e),
+                    }
+                } else {
+                    match self.apply_profile(&name) {
+                        Ok(m) => IpcResponse::ok(m),
+                        Err(e) => IpcResponse::err(e),
+                    }
+                }
+            }
+            IpcRequest::SaveProfile { name, description } => {
+                if self.session0_only {
+                    IpcResponse::err("profile save must run in interactive desktop session")
+                } else {
+                    match self.save_current_profile(&name, description) {
+                        Ok(m) => IpcResponse::ok(m),
+                        Err(e) => IpcResponse::err(e),
+                    }
+                }
+            }
             IpcRequest::AddVirtual => match self.add_virtual() {
                 Ok(m) => IpcResponse::ok(m),
                 Err(e) => IpcResponse::err(e),
             },
-            IpcRequest::RemoveVirtual => match self.remove_virtual() {
-                Ok(m) => IpcResponse::ok(m),
-                Err(e) => IpcResponse::err(e),
-            },
-            IpcRequest::RestoreDesktop => match self.restore_desktop() {
-                Ok(m) => IpcResponse::ok(m),
-                Err(e) => IpcResponse::err(e),
-            },
+            IpcRequest::RemoveVirtual => {
+                if self.session0_only {
+                    let cur = self.session.lock().unwrap().desired();
+                    match self.set_virtual_count(cur.saturating_sub(1)) {
+                        Ok(m) => IpcResponse::ok(m),
+                        Err(e) => IpcResponse::err(e),
+                    }
+                } else {
+                    match self.remove_virtual() {
+                        Ok(m) => IpcResponse::ok(m),
+                        Err(e) => IpcResponse::err(e),
+                    }
+                }
+            }
+            IpcRequest::RestoreDesktop => {
+                if self.session0_only {
+                    match self.set_virtual_count(0) {
+                        Ok(m) => {
+                            self.active_profile = Some("desktop".into());
+                            IpcResponse::ok(m)
+                        }
+                        Err(e) => IpcResponse::err(e),
+                    }
+                } else {
+                    match self.restore_desktop() {
+                        Ok(m) => IpcResponse::ok(m),
+                        Err(e) => IpcResponse::err(e),
+                    }
+                }
+            }
             IpcRequest::ReloadConfig => match self.reload_config() {
                 Ok(m) => IpcResponse::ok(m),
                 Err(e) => IpcResponse::err(e),
@@ -334,7 +445,7 @@ impl Controller {
             return;
         }
         self.stopped = true;
-        if self.session.lock().unwrap().desired() > 0 {
+        if !self.session0_only && self.session.lock().unwrap().desired() > 0 {
             self.ensure_physical_active();
         }
         self.heartbeat.stop();

@@ -27,15 +27,18 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
 
 use daemon::heartbeat::Heartbeat;
+use daemon::service::{self, ServiceError};
 use daemon::session::Session;
+use driver::custom_modes::{self, CustomMode, CustomModeError};
 use driver::parsec_vdd::{self, ParsecVdd};
 use driver::{DeviceStatus, DisplayDriver, DriverError};
 use profile::ProfileConfig;
 use topology::TopologySnapshot;
-use win::{OwnedHandle, last_error, new_event, wide};
+use win::{OwnedHandle, last_error, new_event, shell_elevate_self, wide};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONTROLLER_MUTEX: &str = "Global\\vdisplay-lite-controller";
+const TRAY_MUTEX: &str = "Local\\vdisplay-lite-tray";
 
 mod exit {
     pub const USAGE: u8 = 1;
@@ -67,9 +70,15 @@ COMMANDS:
     profile <NAME>                 Shorthand for 'profile apply <NAME>' (Sunshine/Moonlight hook)
     add / remove / restore         Add/remove 1 virtual display or restore physical desktop (via IPC)
     daemon reload | stop           Reload profiles/hotkeys or stop the running tray/daemon
+    service status | install [--virtual N] [--start] | uninstall | start | stop
+                                   Manage optional Session 0 Windows Service (add --elevate for UAC)
+    custom-mode list | set <0-4> <W> <H> <HZ> | remove <0-4>
+                                   Manage HKLM\\SOFTWARE\\Parsec\\vdd custom modes (add --elevate)
     autostart [on|off|status]      Toggle HKCU Run-at-logon entry
     hold [-n N] [--ping-ms MS] [--seconds S]
                                    Standalone foreground hold for N virtual displays
+    --service [--virtual N] [--ping-ms MS]
+                                   Internal entry point launched by Windows SCM
     help                           Show this help
 
 GLOBAL OPTIONS:
@@ -108,6 +117,7 @@ fn main() -> ExitCode {
 
     let code = match cmd {
         "--tray" | "tray" => cmd_tray(rest, cfg_path),
+        "--service" => cmd_run_service(rest, cfg_path),
         "status" => cmd_status(&cfg_path),
         "list" => cmd_list(rest),
         "hold" => match parse_hold(rest) {
@@ -119,6 +129,8 @@ fn main() -> ExitCode {
         "remove" => cmd_ipc_simple(ipc::IpcRequest::RemoveVirtual),
         "restore" => cmd_ipc_simple(ipc::IpcRequest::RestoreDesktop),
         "daemon" => cmd_daemon(rest),
+        "service" => cmd_service(rest),
+        "custom-mode" | "modes" => cmd_custom_mode(rest),
         "autostart" => cmd_autostart(rest),
         "-V" | "--version" | "version" => {
             println!("vdisplay-lite {VERSION}");
@@ -191,11 +203,18 @@ fn cmd_status(cfg_path: &PathBuf) -> u8 {
         }
         _ => println!("Daemon       : not running"),
     }
+    match service::query_status() {
+        Ok(s) => println!("Win Service  : {s}"),
+        Err(e) => println!("Win Service  : {e}"),
+    }
+    let cmodes = custom_modes::list_modes();
+    println!("Custom modes : {} / {} configured (HKLM\\{})", cmodes.len(), custom_modes::MAX_SLOTS, custom_modes::VDD_REG_ROOT);
     println!("Config       : {}", cfg_path.display());
+    println!("Log file     : {}", log::default_log_path(false).display());
     code
 }
 
-// ---------------------------------------------------------------- tray / daemon / autostart
+// ---------------------------------------------------------------- tray / service / custom-mode / daemon / autostart
 
 fn cmd_tray(args: &[String], cfg_path: PathBuf) -> u8 {
     let mut ping_ms = 100u32;
@@ -219,16 +238,265 @@ fn cmd_tray(args: &[String], cfg_path: PathBuf) -> u8 {
         }
     }
 
-    let _lock = match acquire_controller_lock() {
+    let _tray_lock = match acquire_named_lock(TRAY_MUTEX, "another vdisplay-lite tray instance is already running") {
         Ok(l) => l,
         Err(c) => return c,
     };
-    match ui::tray::run(cfg_path, ping_ms, keep_console) {
+
+    // If the Session 0 Windows Service is already running, attach as a Session 1 UI client
+    // instead of competing for the driver handle.
+    let service_running = matches!(
+        ipc::send(&ipc::IpcRequest::Status, 300),
+        Ok(r) if r.ok && r.status.as_ref().is_some_and(|s| s.mode == "service")
+    );
+
+    let _ctrl_lock = if service_running {
+        None
+    } else {
+        match acquire_controller_lock() {
+            Ok(l) => Some(l),
+            Err(c) => return c,
+        }
+    };
+
+    match ui::tray::run(cfg_path, ping_ms, keep_console, service_running) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
             exit::RUNTIME
         }
+    }
+}
+
+fn cmd_run_service(args: &[String], cfg_path: PathBuf) -> u8 {
+    let mut ping_ms = 100u32;
+    let mut initial_virtual = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ping-ms" => {
+                let Some(v) = args.get(i + 1) else { return usage_error("--ping-ms needs a value") };
+                match v.parse::<u32>() {
+                    Ok(n) if (20..=500).contains(&n) => ping_ms = n,
+                    _ => return usage_error("--ping-ms must be 20..=500"),
+                }
+                i += 2;
+            }
+            "--virtual" => {
+                let Some(v) = args.get(i + 1) else { return usage_error("--virtual needs a count") };
+                match v.parse::<usize>() {
+                    Ok(n) if n <= parsec_vdd::VDD_MAX_DISPLAYS => initial_virtual = n,
+                    _ => return usage_error("--virtual must be 0..=8"),
+                }
+                i += 2;
+            }
+            other => return usage_error(&format!("unknown option '{other}' for --service")),
+        }
+    }
+    let _lock = match acquire_controller_lock() {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    match service::run_dispatcher(cfg_path, ping_ms, initial_virtual) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn cmd_service(args: &[String]) -> u8 {
+    let elevate = args.iter().any(|a| a == "--elevate");
+    let filtered: Vec<String> = args.iter().filter(|a| a.as_str() != "--elevate").cloned().collect();
+    let sub = filtered.first().map(String::as_str).unwrap_or("status");
+
+    if elevate && sub != "status" {
+        let mut raw_args = vec!["service".to_string()];
+        raw_args.extend(filtered.iter().cloned());
+        return match shell_elevate_self(&raw_args.join(" ")) {
+            Ok(()) => {
+                println!("Launched elevated UAC command: {}", raw_args.join(" "));
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        };
+    }
+
+    match sub {
+        "status" => match service::query_status() {
+            Ok(s) => {
+                println!("Service '{}': {s}", service::SERVICE_NAME);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        },
+        "install" => {
+            let mut initial_virtual = 0usize;
+            let mut ping_ms = 100u32;
+            let mut start_after = false;
+            let mut i = 1;
+            while i < filtered.len() {
+                match filtered[i].as_str() {
+                    "--virtual" => {
+                        let Some(v) = filtered.get(i + 1) else { return usage_error("--virtual needs a value") };
+                        match v.parse::<usize>() {
+                            Ok(n) if n <= parsec_vdd::VDD_MAX_DISPLAYS => initial_virtual = n,
+                            _ => return usage_error("--virtual must be 0..=8"),
+                        }
+                        i += 2;
+                    }
+                    "--ping-ms" => {
+                        let Some(v) = filtered.get(i + 1) else { return usage_error("--ping-ms needs a value") };
+                        match v.parse::<u32>() {
+                            Ok(n) if (20..=500).contains(&n) => ping_ms = n,
+                            _ => return usage_error("--ping-ms must be 20..=500"),
+                        }
+                        i += 2;
+                    }
+                    "--start" => {
+                        start_after = true;
+                        i += 1;
+                    }
+                    other => return usage_error(&format!("unknown option '{other}' for service install")),
+                }
+            }
+            match service::install(initial_virtual, ping_ms) {
+                Ok(()) => {
+                    println!("Installed Windows Service '{}' (initial virtual={initial_virtual})", service::SERVICE_NAME);
+                    if start_after {
+                        if let Err(e) = service::start() {
+                            eprintln!("warning: installed, but failed to start: {e}");
+                            return exit::RUNTIME;
+                        }
+                        println!("Started Windows Service '{}'", service::SERVICE_NAME);
+                    }
+                    0
+                }
+                Err(ServiceError::NeedElevation) => {
+                    eprintln!("error: {}", ServiceError::NeedElevation);
+                    exit::RUNTIME
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit::RUNTIME
+                }
+            }
+        }
+        "uninstall" => match service::uninstall() {
+            Ok(()) => {
+                println!("Uninstalled Windows Service '{}'", service::SERVICE_NAME);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        },
+        "start" => match service::start() {
+            Ok(()) => {
+                println!("Started Windows Service '{}'", service::SERVICE_NAME);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        },
+        "stop" => match service::stop() {
+            Ok(()) => {
+                println!("Stopped Windows Service '{}'", service::SERVICE_NAME);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        },
+        other => usage_error(&format!("unknown service subcommand '{other}'")),
+    }
+}
+
+fn cmd_custom_mode(args: &[String]) -> u8 {
+    let elevate = args.iter().any(|a| a == "--elevate");
+    let filtered: Vec<String> = args.iter().filter(|a| a.as_str() != "--elevate").cloned().collect();
+    let sub = filtered.first().map(String::as_str).unwrap_or("list");
+
+    if elevate && sub != "list" {
+        let mut raw = vec!["custom-mode".to_string()];
+        raw.extend(filtered.iter().cloned());
+        return match shell_elevate_self(&raw.join(" ")) {
+            Ok(()) => {
+                println!("Launched elevated UAC command: {}", raw.join(" "));
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        };
+    }
+
+    match sub {
+        "list" | "ls" => {
+            let modes = custom_modes::list_modes();
+            println!("Registry: HKLM\\{}", custom_modes::VDD_REG_ROOT);
+            if modes.is_empty() {
+                println!("(no custom modes configured; slots 0..=4 are empty)");
+            } else {
+                println!("{:<6} {:>12} {:>6}", "SLOT", "RESOLUTION", "HZ");
+                for (slot, m) in modes {
+                    println!("{:<6} {:>12} {:>6}", slot, format!("{}x{}", m.width, m.height), m.hz);
+                }
+            }
+            0
+        }
+        "set" => {
+            if filtered.len() != 5 {
+                return usage_error("usage: custom-mode set <SLOT 0-4> <WIDTH> <HEIGHT> <HZ> [--elevate]");
+            }
+            let Ok(slot) = filtered[1].parse::<u8>() else { return usage_error("slot must be 0..=4") };
+            let Ok(width) = filtered[2].parse::<u32>() else { return usage_error("width must be an integer") };
+            let Ok(height) = filtered[3].parse::<u32>() else { return usage_error("height must be an integer") };
+            let Ok(hz) = filtered[4].parse::<u32>() else { return usage_error("hz must be an integer") };
+            match custom_modes::set_mode(slot, CustomMode { width, height, hz }) {
+                Ok(()) => {
+                    println!("Saved custom mode slot {slot}: {width}x{height} @{hz}Hz (re-plug virtual display to apply)");
+                    0
+                }
+                Err(CustomModeError::NeedElevation) => {
+                    eprintln!("error: {}", CustomModeError::NeedElevation);
+                    exit::RUNTIME
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit::RUNTIME
+                }
+            }
+        }
+        "remove" | "rm" | "delete" => {
+            if filtered.len() != 2 {
+                return usage_error("usage: custom-mode remove <SLOT 0-4> [--elevate]");
+            }
+            let Ok(slot) = filtered[1].parse::<u8>() else { return usage_error("slot must be 0..=4") };
+            match custom_modes::remove_mode(slot) {
+                Ok(()) => {
+                    println!("Removed custom mode slot {slot}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit::RUNTIME
+                }
+            }
+        }
+        other => usage_error(&format!("unknown custom-mode subcommand '{other}'")),
     }
 }
 
@@ -620,20 +888,38 @@ fn parse_apply(args: &[String]) -> Result<ApplyOpts, String> {
 fn cmd_profile_apply(cfg_path: &PathBuf, o: ApplyOpts) -> u8 {
     // If a resident tray/service daemon is listening and standalone flags were not requested,
     // delegate over Named Pipe IPC so CLI hooks return immediately!
-    if !o.standalone && o.confirm_secs.is_none() && o.seconds.is_none() && ipc::is_daemon_running() {
-        match ipc::send(&ipc::IpcRequest::ApplyProfile { name: o.name.clone() }, 3000) {
-            Ok(resp) if resp.ok => {
-                println!("{}", resp.message);
-                return 0;
-            }
-            Ok(resp) => {
-                eprintln!("error: {}", resp.message);
-                return exit::RUNTIME;
-            }
-            Err(ipc::ClientError::NotRunning) => {}
-            Err(e) => {
-                eprintln!("error: {e}");
-                return exit::RUNTIME;
+    if !o.standalone && o.confirm_secs.is_none() && o.seconds.is_none() {
+        if let Ok(st_resp) = ipc::send(&ipc::IpcRequest::Status, 500) {
+            if st_resp.ok {
+                let is_service = st_resp.status.as_ref().is_some_and(|s| s.mode == "service");
+                if is_service {
+                    // Session 0 Service owns the driver; apply CCD topology from this Session 1 CLI process.
+                    return match profile::engine::apply_via_service(cfg_path, &o.name, None) {
+                        Ok(msg) => {
+                            println!("{msg}");
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            exit::RUNTIME
+                        }
+                    };
+                }
+                match ipc::send(&ipc::IpcRequest::ApplyProfile { name: o.name.clone() }, 3000) {
+                    Ok(resp) if resp.ok => {
+                        println!("{}", resp.message);
+                        return 0;
+                    }
+                    Ok(resp) => {
+                        eprintln!("error: {}", resp.message);
+                        return exit::RUNTIME;
+                    }
+                    Err(ipc::ClientError::NotRunning) => {}
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return exit::RUNTIME;
+                    }
+                }
             }
         }
     }
@@ -747,7 +1033,9 @@ fn apply_virtual_profile(
 
     let session = Arc::new(Mutex::new(session));
     let hb_session = session.clone();
-    let mut heartbeat = match Heartbeat::spawn(o.ping_ms, move || hb_session.lock().unwrap().tick()) {
+    let mut heartbeat = match Heartbeat::spawn(o.ping_ms, move || {
+        hb_session.lock().unwrap().tick();
+    }) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("error: cannot start heartbeat: {e}");
@@ -922,15 +1210,19 @@ fn parse_hold(args: &[String]) -> Result<HoldOpts, String> {
 
 /// Process-wide single controller lock (only one process may own the driver watchdog).
 fn acquire_controller_lock() -> Result<OwnedHandle, u8> {
-    let name = wide(CONTROLLER_MUTEX);
+    acquire_named_lock(CONTROLLER_MUTEX, "another vdisplay-lite controller is already running")
+}
+
+fn acquire_named_lock(mutex_name: &str, busy_msg: &str) -> Result<OwnedHandle, u8> {
+    let name = wide(mutex_name);
     let h = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
     let err = last_error();
     let Some(h) = OwnedHandle::from_raw(h) else {
-        eprintln!("error: cannot create controller mutex ({err})");
+        eprintln!("error: cannot create mutex '{mutex_name}' ({err})");
         return Err(exit::RUNTIME);
     };
     if err == ERROR_ALREADY_EXISTS {
-        eprintln!("error: another vdisplay-lite controller is already running");
+        eprintln!("error: {busy_msg}");
         return Err(exit::BUSY);
     }
     Ok(h)
@@ -995,7 +1287,9 @@ fn hold_inner(o: &HoldOpts, stop: &OwnedHandle) -> u8 {
 
     let session = Arc::new(Mutex::new(session));
     let hb_session = session.clone();
-    let mut heartbeat = match Heartbeat::spawn(o.ping_ms, move || hb_session.lock().unwrap().tick()) {
+    let mut heartbeat = match Heartbeat::spawn(o.ping_ms, move || {
+        hb_session.lock().unwrap().tick();
+    }) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("error: cannot start heartbeat: {e}");

@@ -3,7 +3,11 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use crate::topology::{DisplayInfo, TargetKey, TargetLayout, TopologyError, all_available_displays, desktop_size, normalize_positions};
+use crate::ipc::{self, IpcRequest};
+use crate::topology::{
+    DisplayInfo, TargetKey, TargetLayout, TopologyError, TopologySnapshot, all_available_displays, apply_layout,
+    desktop_size, normalize_positions,
+};
 
 use super::{PhysicalDisplaySpec, PhysicalMode, Placement, Profile, ProfileError, RelativeEdge};
 
@@ -208,6 +212,78 @@ fn match_physical<'a>(
         }
     }
     None
+}
+
+/// Apply a named profile in Session 1 while delegating Parsec VDD driver ownership &
+/// heartbeat to the Session 0 Windows Service over Named Pipe IPC.
+pub fn apply_via_service(
+    cfg_path: &std::path::Path,
+    name: &str,
+    snapshot_slot: Option<&mut Option<TopologySnapshot>>,
+) -> Result<String, String> {
+    let mut cfg = super::load_or_init(cfg_path).map_err(|e| e.to_string())?;
+    let prof = cfg
+        .profiles
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("profile '{name}' not found"))?;
+    prof.validate().map_err(|e| e.to_string())?;
+
+    let prev_virt = match ipc::send(&IpcRequest::Status, 2000) {
+        Ok(r) if r.ok => r.status.map(|s| s.virtual_count).unwrap_or(0),
+        Ok(r) => return Err(r.message),
+        Err(e) => return Err(e.to_string()),
+    };
+    let need_virt = prof.virtual_displays.len();
+
+    let mut local_snap: Option<TopologySnapshot> = None;
+    let snap_ref = match snapshot_slot {
+        Some(s) => s,
+        None => &mut local_snap,
+    };
+
+    if prev_virt == 0 && need_virt > 0 {
+        *snap_ref = TopologySnapshot::capture().ok();
+    }
+
+    if need_virt == 0 {
+        let restored_exact = if prof.physical.mode == PhysicalMode::EnableAll && prof.physical.displays.is_empty() {
+            snap_ref.as_ref().and_then(|s| s.restore().ok()).is_some()
+        } else {
+            false
+        };
+        if !restored_exact {
+            let avail = all_available_displays().map_err(|e| format!("QueryDisplayConfig failed ({e})"))?;
+            let plan = plan_layout(&prof, &avail).map_err(|e| e.to_string())?;
+            apply_layout(&plan).map_err(|e| e.to_string())?;
+        }
+        let resp = ipc::send(&IpcRequest::SetVirtualCount { count: 0 }, 5000).map_err(|e| e.to_string())?;
+        if !resp.ok {
+            return Err(resp.message);
+        }
+        *snap_ref = None;
+    } else {
+        let resp = ipc::send(&IpcRequest::SetVirtualCount { count: need_virt }, 15_000).map_err(|e| e.to_string())?;
+        if !resp.ok {
+            return Err(resp.message);
+        }
+        let avail = wait_for_virtual_displays(need_virt, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        let plan = plan_layout(&prof, &avail).map_err(|e| e.to_string())?;
+        if let Err(e) = apply_layout(&plan) {
+            if prev_virt == 0 {
+                if let Some(s) = snap_ref.take() {
+                    let _ = s.restore();
+                }
+                let _ = ipc::send(&IpcRequest::SetVirtualCount { count: 0 }, 5000);
+            }
+            return Err(e.to_string());
+        }
+    }
+
+    let _ = ipc::send(&IpcRequest::SetActiveProfile { name: Some(name.to_string()) }, 2000);
+    cfg.active_profile = Some(name.to_string());
+    let _ = super::save_atomic(cfg_path, &cfg);
+    Ok(format!("applied profile '{name}' via service ({need_virt} virtual)"))
 }
 
 /// Poll Windows CCD until at least `expected_virtual` Parsec monitors are enumerated and available.

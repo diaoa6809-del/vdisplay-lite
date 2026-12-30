@@ -5,8 +5,10 @@ use std::ptr;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{HDEVINFO, SetupDiDestroyDeviceInfoList};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Registry::{HKEY, RegCloseKey};
+use windows_sys::Win32::System::Services::{CloseServiceHandle, SC_HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DestroyMenu, HICON, HMENU};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DestroyMenu, HICON, HMENU, SW_SHOWNORMAL};
 
 /// UTF-16, NUL terminated.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -132,5 +134,36 @@ impl Drop for OwnedIcon {
         if !self.0.is_null() {
             unsafe { DestroyIcon(self.0) };
         }
+    }
+}
+
+/// Owned Service Control Manager handle (`SC_HANDLE`), closed on drop.
+pub struct OwnedScHandle(pub SC_HANDLE);
+
+impl OwnedScHandle {
+    pub fn from_raw(h: SC_HANDLE) -> Option<Self> {
+        if h.is_null() { None } else { Some(Self(h)) }
+    }
+}
+
+impl Drop for OwnedScHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+}
+
+/// Re-launch the current executable with UAC elevation (`runas`) and the given argument string.
+pub fn shell_elevate_self(args: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params = wide(args);
+    let r = unsafe { ShellExecuteW(ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), ptr::null(), SW_SHOWNORMAL) };
+    if (r as usize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("UAC elevation cancelled or failed (ShellExecute code {})", r as usize))
     }
 }

@@ -39,6 +39,10 @@ pub enum IpcRequest {
     Status,
     ApplyProfile { name: String },
     SaveProfile { name: String, description: Option<String> },
+    /// Set exact virtual display count (used by Session 1 Tray/CLI talking to Session 0 Service).
+    SetVirtualCount { count: usize },
+    /// Record active profile label in Session 0 Service after Session 1 applied topology.
+    SetActiveProfile { name: Option<String> },
     AddVirtual,
     RemoveVirtual,
     RestoreDesktop,
@@ -184,10 +188,6 @@ pub fn send_to(pipe_name: &str, req: &IpcRequest, connect_timeout_ms: u32) -> Re
         .next()
         .ok_or_else(|| ClientError::Protocol("empty response from daemon".into()))?;
     serde_json::from_str(line).map_err(|e| ClientError::Protocol(e.to_string()))
-}
-
-pub fn is_daemon_running() -> bool {
-    matches!(send(&IpcRequest::Ping, 300), Ok(r) if r.ok)
 }
 
 /// Overlapped Named Pipe server. Stops promptly when dropped or `stop()` is called.

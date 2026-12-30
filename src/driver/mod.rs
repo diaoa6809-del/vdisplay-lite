@@ -1,6 +1,7 @@
 //! Driver abstraction layer. `ParsecVdd` is the first backend; the trait leaves room for
 //! Virtual-Display-Driver / SudoVDA backends later.
 
+pub mod custom_modes;
 pub mod parsec_vdd;
 
 use std::fmt;
