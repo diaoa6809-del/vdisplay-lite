@@ -4,8 +4,10 @@
 mod log;
 mod daemon;
 mod driver;
+mod ipc;
 mod profile;
 mod topology;
+mod ui;
 mod win;
 
 use std::ffi::c_void;
@@ -44,24 +46,30 @@ mod exit {
 }
 
 const HELP: &str = "\
-vdisplay-lite — Parsec VDD virtual display & profile controller
+vdisplay-lite — Parsec VDD virtual display & multi-monitor profile manager
 
 USAGE:
+    vdisplay-lite                          Start native system tray (default)
+    vdisplay-lite --tray [--ping-ms MS] [--keep-console]
     vdisplay-lite <COMMAND> [OPTIONS]
 
 COMMANDS:
-    status                         Driver installation / health / version
+    tray                           Start native system tray + Named Pipe IPC server
+    status                         Driver health, version, active displays & daemon status
     list [-a|--all]                List displays (active by default; -a includes inactive)
-    hold [-n N] [--ping-ms MS] [--seconds S]
-                                   Plug N virtual displays (default 1) and keep them alive
     profile list                   List configured profiles (auto-creates profiles.json)
     profile show <NAME>            Print a profile definition as JSON
     profile save <NAME> [--desc D] Save current display layout into profiles.json
     profile delete <NAME>          Delete a profile from profiles.json
     profile init [--force]         Create (or reset with --force) default presets
-    profile apply <NAME> [--confirm [SECS]] [--seconds S] [--ping-ms MS] [--no-restore]
-                                   Apply a profile with anti-blackout protection;
-                                   holds heartbeat when virtual displays > 0
+    profile apply <NAME> [OPTS]    Switch to profile (via running tray/daemon if present;
+                                   otherwise standalone: --confirm [S] --seconds S --standalone)
+    profile <NAME>                 Shorthand for 'profile apply <NAME>' (Sunshine/Moonlight hook)
+    add / remove / restore         Add/remove 1 virtual display or restore physical desktop (via IPC)
+    daemon reload | stop           Reload profiles/hotkeys or stop the running tray/daemon
+    autostart [on|off|status]      Toggle HKCU Run-at-logon entry
+    hold [-n N] [--ping-ms MS] [--seconds S]
+                                   Standalone foreground hold for N virtual displays
     help                           Show this help
 
 GLOBAL OPTIONS:
@@ -95,10 +103,11 @@ fn main() -> ExitCode {
     }
 
     let cfg_path = config_path.unwrap_or_else(profile::default_config_path);
-    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    let cmd = args.first().map(String::as_str).unwrap_or("--tray");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
 
     let code = match cmd {
+        "--tray" | "tray" => cmd_tray(rest, cfg_path),
         "status" => cmd_status(&cfg_path),
         "list" => cmd_list(rest),
         "hold" => match parse_hold(rest) {
@@ -106,6 +115,11 @@ fn main() -> ExitCode {
             Err(e) => usage_error(&e),
         },
         "profile" => cmd_profile(rest, &cfg_path),
+        "add" => cmd_ipc_simple(ipc::IpcRequest::AddVirtual),
+        "remove" => cmd_ipc_simple(ipc::IpcRequest::RemoveVirtual),
+        "restore" => cmd_ipc_simple(ipc::IpcRequest::RestoreDesktop),
+        "daemon" => cmd_daemon(rest),
+        "autostart" => cmd_autostart(rest),
         "-V" | "--version" | "version" => {
             println!("vdisplay-lite {VERSION}");
             0
@@ -161,8 +175,123 @@ fn cmd_status(cfg_path: &PathBuf) -> u8 {
         }
         Err(e) => println!("Displays     : query failed ({e})"),
     }
+    match ipc::send(&ipc::IpcRequest::Status, 500) {
+        Ok(resp) if resp.ok => {
+            if let Some(st) = resp.status {
+                println!(
+                    "Daemon       : running ({}, profile={}, virtual={}/{}, pings={}, reconnects={})",
+                    st.mode,
+                    st.active_profile.as_deref().unwrap_or("custom"),
+                    st.virtual_count,
+                    st.max_displays,
+                    st.pings,
+                    st.reconnects
+                );
+            }
+        }
+        _ => println!("Daemon       : not running"),
+    }
     println!("Config       : {}", cfg_path.display());
     code
+}
+
+// ---------------------------------------------------------------- tray / daemon / autostart
+
+fn cmd_tray(args: &[String], cfg_path: PathBuf) -> u8 {
+    let mut ping_ms = 100u32;
+    let mut keep_console = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ping-ms" => {
+                let Some(v) = args.get(i + 1) else { return usage_error("--ping-ms needs a value") };
+                match v.parse::<u32>() {
+                    Ok(n) if (20..=500).contains(&n) => ping_ms = n,
+                    _ => return usage_error("--ping-ms must be 20..=500"),
+                }
+                i += 2;
+            }
+            "--keep-console" => {
+                keep_console = true;
+                i += 1;
+            }
+            other => return usage_error(&format!("unknown option '{other}' for tray")),
+        }
+    }
+
+    let _lock = match acquire_controller_lock() {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    match ui::tray::run(cfg_path, ping_ms, keep_console) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn cmd_ipc_simple(req: ipc::IpcRequest) -> u8 {
+    match ipc::send(&req, 3000) {
+        Ok(resp) if resp.ok => {
+            println!("{}", resp.message);
+            0
+        }
+        Ok(resp) => {
+            eprintln!("error: {}", resp.message);
+            exit::RUNTIME
+        }
+        Err(ipc::ClientError::NotRunning) => {
+            eprintln!("error: vdisplay-lite tray/daemon is not running (start it with 'vdisplay-lite --tray')");
+            exit::RUNTIME
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn cmd_daemon(args: &[String]) -> u8 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "reload" => cmd_ipc_simple(ipc::IpcRequest::ReloadConfig),
+        "stop" | "shutdown" => cmd_ipc_simple(ipc::IpcRequest::Shutdown),
+        "ping" => cmd_ipc_simple(ipc::IpcRequest::Ping),
+        other => usage_error(&format!("unknown daemon subcommand '{other}' (expected reload|stop|ping)")),
+    }
+}
+
+fn cmd_autostart(args: &[String]) -> u8 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            println!("Start with Windows: {}", if ui::autostart::is_enabled() { "enabled" } else { "disabled" });
+            0
+        }
+        "on" | "enable" => match ui::autostart::set_enabled(true) {
+            Ok(()) => {
+                println!("Start with Windows enabled");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        },
+        "off" | "disable" => match ui::autostart::set_enabled(false) {
+            Ok(()) => {
+                println!("Start with Windows disabled");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit::RUNTIME
+            }
+        },
+        other => usage_error(&format!("unknown autostart option '{other}' (expected on|off|status)")),
+    }
 }
 
 fn print_driver_hint(status: &DeviceStatus) {
@@ -262,6 +391,11 @@ fn cmd_profile(args: &[String], cfg_path: &PathBuf) -> u8 {
             cmd_profile_delete(cfg_path, name)
         }
         "apply" => match parse_apply(rest) {
+            Ok(opts) => cmd_profile_apply(cfg_path, opts),
+            Err(e) => usage_error(&e),
+        },
+        // Shorthand: `vdisplay-lite profile <NAME>` (e.g. for Sunshine/Moonlight hooks)
+        other if !other.starts_with('-') => match parse_apply(args) {
             Ok(opts) => cmd_profile_apply(cfg_path, opts),
             Err(e) => usage_error(&e),
         },
@@ -423,6 +557,7 @@ struct ApplyOpts {
     seconds: Option<u32>,
     ping_ms: u32,
     restore_on_exit: bool,
+    standalone: bool,
 }
 
 fn parse_apply(args: &[String]) -> Result<ApplyOpts, String> {
@@ -438,6 +573,7 @@ fn parse_apply(args: &[String]) -> Result<ApplyOpts, String> {
         seconds: None,
         ping_ms: 100,
         restore_on_exit: true,
+        standalone: false,
     };
     let mut i = 1;
     while i < args.len() {
@@ -468,6 +604,10 @@ fn parse_apply(args: &[String]) -> Result<ApplyOpts, String> {
                 o.restore_on_exit = false;
                 i += 1;
             }
+            "--standalone" => {
+                o.standalone = true;
+                i += 1;
+            }
             other => return Err(format!("unknown option '{other}' for profile apply")),
         }
     }
@@ -478,6 +618,25 @@ fn parse_apply(args: &[String]) -> Result<ApplyOpts, String> {
 }
 
 fn cmd_profile_apply(cfg_path: &PathBuf, o: ApplyOpts) -> u8 {
+    // If a resident tray/service daemon is listening and standalone flags were not requested,
+    // delegate over Named Pipe IPC so CLI hooks return immediately!
+    if !o.standalone && o.confirm_secs.is_none() && o.seconds.is_none() && ipc::is_daemon_running() {
+        match ipc::send(&ipc::IpcRequest::ApplyProfile { name: o.name.clone() }, 3000) {
+            Ok(resp) if resp.ok => {
+                println!("{}", resp.message);
+                return 0;
+            }
+            Ok(resp) => {
+                eprintln!("error: {}", resp.message);
+                return exit::RUNTIME;
+            }
+            Err(ipc::ClientError::NotRunning) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                return exit::RUNTIME;
+            }
+        }
+    }
     let mut cfg = match profile::load_or_init(cfg_path) {
         Ok(c) => c,
         Err(e) => {

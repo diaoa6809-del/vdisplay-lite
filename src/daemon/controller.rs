@@ -1,0 +1,357 @@
+//! Resident daemon controller shared by Tray mode (M3) and Windows Service mode (M4).
+//!
+//! Coordinates the `Session` (driver + heartbeat), `ProfileConfig` (`profiles.json`),
+//! `TopologySnapshot` (restore-to-physical safety net), and IPC commands.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::daemon::heartbeat::Heartbeat;
+use crate::daemon::session::Session;
+use crate::driver::parsec_vdd::{self, ParsecVdd};
+use crate::driver::{DeviceStatus, DisplayDriver};
+use crate::ipc::{DaemonStatus, IpcRequest, IpcResponse};
+use crate::profile::{self, ProfileConfig};
+use crate::topology::{self, TopologySnapshot};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct Controller {
+    mode_label: &'static str,
+    config_path: PathBuf,
+    config: ProfileConfig,
+    session: Arc<Mutex<Session>>,
+    heartbeat: Heartbeat,
+    driver_version: Option<String>,
+    /// Captured right before transitioning from 0 -> N virtual displays so returning to
+    /// `desktop` / shutting down restores the exact physical layout & DPI.
+    pre_virtual_snapshot: Option<TopologySnapshot>,
+    active_profile: Option<String>,
+    stopped: bool,
+}
+
+impl Controller {
+    pub fn new(mode_label: &'static str, config_path: PathBuf, ping_ms: u32) -> Result<Self, String> {
+        let config = profile::load_or_init(&config_path).map_err(|e| e.to_string())?;
+
+        // Probe driver version once without failing startup if driver is missing/disabled.
+        let mut probe = ParsecVdd::new();
+        let driver_version = probe.open().and_then(|_| probe.version()).ok();
+        probe.close();
+        match &driver_version {
+            Some(v) => log_info!("Parsec VDD {v} detected"),
+            None => log_warn!("Parsec VDD unavailable at startup ({})", parsec_vdd::query_adapter().status),
+        }
+
+        let session = Arc::new(Mutex::new(Session::new(Box::new(ParsecVdd::new()))));
+        let hb_session = session.clone();
+        let heartbeat = Heartbeat::spawn(ping_ms, move || hb_session.lock().unwrap().tick())
+            .map_err(|e| format!("failed to start heartbeat thread: {e}"))?;
+
+        let active_profile = if config.profiles.contains_key("desktop") {
+            Some("desktop".into())
+        } else {
+            config.active_profile.clone()
+        };
+
+        Ok(Self {
+            mode_label,
+            config_path,
+            config,
+            session,
+            heartbeat,
+            driver_version,
+            pre_virtual_snapshot: None,
+            active_profile,
+            stopped: false,
+        })
+    }
+
+    pub fn config(&self) -> &ProfileConfig {
+        &self.config
+    }
+
+    pub fn config_path(&self) -> &PathBuf {
+        &self.config_path
+    }
+
+    pub fn active_profile(&self) -> Option<&str> {
+        self.active_profile.as_deref()
+    }
+
+    pub fn virtual_count(&self) -> usize {
+        self.session.lock().unwrap().active().len()
+    }
+
+    pub fn status(&mut self) -> DaemonStatus {
+        let adapter = parsec_vdd::query_adapter();
+        if self.driver_version.is_none() && adapter.status == DeviceStatus::Ok {
+            let mut probe = ParsecVdd::new();
+            self.driver_version = probe.open().and_then(|_| probe.version()).ok();
+        }
+        let s = self.session.lock().unwrap();
+        let st = s.stats();
+        DaemonStatus {
+            version: VERSION.into(),
+            mode: self.mode_label.into(),
+            driver_status: adapter.status.to_string(),
+            driver_version: self.driver_version.clone(),
+            active_profile: self.active_profile.clone(),
+            virtual_count: s.active().len(),
+            max_displays: s.max_displays(),
+            pings: st.pings,
+            ping_failures: st.ping_failures,
+            reconnects: st.reconnects,
+            config_path: self.config_path.display().to_string(),
+        }
+    }
+
+    pub fn reload_config(&mut self) -> Result<String, String> {
+        let cfg = profile::load_or_init(&self.config_path).map_err(|e| e.to_string())?;
+        let n = cfg.profiles.len();
+        self.config = cfg;
+        log_info!("reloaded {} profile(s) from {}", n, self.config_path.display());
+        Ok(format!("reloaded {n} profile(s)"))
+    }
+
+    /// Apply a named profile from `profiles.json`.
+    pub fn apply_profile(&mut self, name: &str) -> Result<String, String> {
+        // Reload config on apply so manual edits to profiles.json take effect immediately.
+        if let Ok(fresh) = profile::load_or_init(&self.config_path) {
+            self.config = fresh;
+        }
+        let prof = self
+            .config
+            .profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("profile '{name}' not found"))?;
+        prof.validate().map_err(|e| e.to_string())?;
+
+        let prev_virt = self.session.lock().unwrap().desired();
+        let need_virt = prof.virtual_displays.len();
+
+        // Capture physical baseline before entering any virtual-display mode.
+        if prev_virt == 0 && need_virt > 0 {
+            self.pre_virtual_snapshot = TopologySnapshot::capture().ok();
+            log_debug!("saved physical baseline snapshot before entering '{name}'");
+        }
+
+        if need_virt == 0 {
+            // Transitioning to physical-only: restore physical displays *before* unplugging virtuals
+            // so Windows never drops to 0 active displays.
+            // If this is an unconstrained `enable_all` profile (like built-in `desktop`) and we have
+            // a captured pre-virtual snapshot, restore that exact snapshot first so refresh rates
+            // (e.g. 100Hz / 144Hz), coordinates, and DPI come back identically!
+            let restored_exact = if prof.physical.mode == profile::PhysicalMode::EnableAll
+                && prof.physical.displays.is_empty()
+            {
+                if let Some(snap) = &self.pre_virtual_snapshot {
+                    match snap.restore() {
+                        Ok(()) => {
+                            log_info!("restored exact physical baseline snapshot for '{name}'");
+                            true
+                        }
+                        Err(e) => {
+                            log_warn!("snapshot restore failed ({e}); falling back to profile planner");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !restored_exact {
+                let avail = topology::all_available_displays()
+                    .map_err(|e| format!("QueryDisplayConfig failed ({e})"))?;
+                match profile::engine::plan_layout(&prof, &avail).and_then(|plan| {
+                    topology::apply_layout(&plan)?;
+                    Ok(plan.len())
+                }) {
+                    Ok(n) => log_info!("switched to physical profile '{name}' ({n} active)"),
+                    Err(e) => {
+                        log_warn!("applying '{name}' failed ({e}); falling back to saved physical snapshot");
+                        if let Some(snap) = &self.pre_virtual_snapshot {
+                            let _ = snap.restore();
+                        } else {
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+            }
+            if prev_virt > 0 {
+                let _ = self.session.lock().unwrap().set_desired(0);
+            }
+            self.pre_virtual_snapshot = None;
+        } else {
+            // Plug/unplug virtual displays to match `need_virt`.
+            let set_res = self.session.lock().unwrap().set_desired(need_virt);
+            if let Err(e) = set_res {
+                return Err(format!("driver error: {e}"));
+            }
+            let avail = profile::engine::wait_for_virtual_displays(need_virt, Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+            let plan = profile::engine::plan_layout(&prof, &avail).map_err(|e| e.to_string())?;
+            if let Err(e) = topology::apply_layout(&plan) {
+                if prev_virt == 0 {
+                    if let Some(snap) = self.pre_virtual_snapshot.take() {
+                        let _ = snap.restore();
+                    }
+                    let _ = self.session.lock().unwrap().set_desired(0);
+                }
+                return Err(e.to_string());
+            }
+            log_info!("applied profile '{name}' ({} active, {need_virt} virtual)", plan.len());
+        }
+
+        self.active_profile = Some(name.to_string());
+        self.config.active_profile = Some(name.to_string());
+        let _ = profile::save_atomic(&self.config_path, &self.config);
+        Ok(format!("applied profile '{name}' ({need_virt} virtual)"))
+    }
+
+    pub fn add_virtual(&mut self) -> Result<String, String> {
+        let cur = self.session.lock().unwrap().desired();
+        if cur == 0 {
+            self.pre_virtual_snapshot = TopologySnapshot::capture().ok();
+        }
+        let target = cur + 1;
+        self.session.lock().unwrap().set_desired(target).map_err(|e| e.to_string())?;
+        self.active_profile = None;
+        Ok(format!("virtual displays: {target}"))
+    }
+
+    pub fn remove_virtual(&mut self) -> Result<String, String> {
+        let cur = self.session.lock().unwrap().desired();
+        if cur == 0 {
+            return Ok("no virtual displays active".into());
+        }
+        if cur == 1 {
+            // Ensure at least one physical display is active before unplugging the last virtual display!
+            self.ensure_physical_active();
+        }
+        let target = cur - 1;
+        self.session.lock().unwrap().set_desired(target).map_err(|e| e.to_string())?;
+        if target == 0 {
+            self.pre_virtual_snapshot = None;
+            if self.config.profiles.contains_key("desktop") {
+                self.active_profile = Some("desktop".into());
+            }
+        } else {
+            self.active_profile = None;
+        }
+        Ok(format!("virtual displays: {target}"))
+    }
+
+    pub fn restore_desktop(&mut self) -> Result<String, String> {
+        if self.config.profiles.contains_key("desktop") {
+            self.apply_profile("desktop")
+        } else {
+            self.ensure_physical_active();
+            let _ = self.session.lock().unwrap().set_desired(0);
+            self.pre_virtual_snapshot = None;
+            self.active_profile = None;
+            Ok("restored physical desktop".into())
+        }
+    }
+
+    pub fn save_current_profile(&mut self, name: &str, description: Option<String>) -> Result<String, String> {
+        let displays = topology::all_available_displays().map_err(|e| format!("QueryDisplayConfig failed ({e})"))?;
+        let desc = description.unwrap_or_else(|| {
+            let act = displays.iter().filter(|d| d.active).count();
+            let virt = displays.iter().filter(|d| d.active && d.is_parsec).count();
+            format!("Saved layout ({act} active, {virt} virtual)")
+        });
+        let captured = profile::capture_profile(desc, &displays);
+        captured.validate().map_err(|e| e.to_string())?;
+        self.config.profiles.insert(name.to_string(), captured);
+        self.config.active_profile = Some(name.to_string());
+        self.active_profile = Some(name.to_string());
+        profile::save_atomic(&self.config_path, &self.config).map_err(|e| e.to_string())?;
+        Ok(format!("saved profile '{name}'"))
+    }
+
+    /// Ensure at least one physical monitor is active (anti-blackout safety before unplugging all virtuals).
+    fn ensure_physical_active(&self) {
+        let has_active_phys = topology::active_displays()
+            .map(|list| list.iter().any(|d| !d.is_parsec))
+            .unwrap_or(false);
+        if has_active_phys {
+            return;
+        }
+        if let Some(snap) = &self.pre_virtual_snapshot {
+            log_info!("restoring physical display snapshot before removing virtual displays");
+            let _ = snap.restore();
+        } else if let Ok(avail) = topology::all_available_displays() {
+            let desk = profile::ProfileConfig::default_presets().profiles.remove("desktop").unwrap();
+            if let Ok(plan) = profile::engine::plan_layout(&desk, &avail) {
+                let _ = topology::apply_layout(&plan);
+            }
+        }
+    }
+
+    pub fn handle_request(&mut self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Ping => IpcResponse::ok("pong"),
+            IpcRequest::Status => {
+                let st = self.status();
+                IpcResponse::with_status("ok", st)
+            }
+            IpcRequest::ApplyProfile { name } => match self.apply_profile(&name) {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::SaveProfile { name, description } => match self.save_current_profile(&name, description) {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::AddVirtual => match self.add_virtual() {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::RemoveVirtual => match self.remove_virtual() {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::RestoreDesktop => match self.restore_desktop() {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::ReloadConfig => match self.reload_config() {
+                Ok(m) => IpcResponse::ok(m),
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::Shutdown => IpcResponse::ok("shutting down"),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if self.session.lock().unwrap().desired() > 0 {
+            self.ensure_physical_active();
+        }
+        self.heartbeat.stop();
+        let mut s = self.session.lock().unwrap();
+        let st = s.stats();
+        s.shutdown();
+        log_info!(
+            "controller stopped (pings {}, failures {}, reconnects {})",
+            st.pings,
+            st.ping_failures,
+            st.reconnects
+        );
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

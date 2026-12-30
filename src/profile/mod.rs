@@ -62,6 +62,8 @@ fn default_version() -> u32 {
 pub struct Profile {
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
     #[serde(default)]
     pub physical: PhysicalConfig,
     #[serde(default)]
@@ -209,6 +211,7 @@ impl ProfileConfig {
             "desktop".into(),
             Profile {
                 description: "Physical monitor(s) only, no virtual displays".into(),
+                hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::EnableAll, displays: Vec::new() },
                 virtual_displays: Vec::new(),
             },
@@ -217,6 +220,7 @@ impl ProfileConfig {
             "tablet-ext".into(),
             Profile {
                 description: "Extend desktop with one 1920x1080@60 virtual display on the right".into(),
+                hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::Keep, displays: Vec::new() },
                 virtual_displays: vec![VirtualDisplaySpec {
                     width: 1920,
@@ -233,6 +237,7 @@ impl ProfileConfig {
             "debug-dual".into(),
             Profile {
                 description: "Multi-screen debug: 1080p portrait (left) + 2560x1440 150% (right)".into(),
+                hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::Keep, displays: Vec::new() },
                 virtual_displays: vec![
                     VirtualDisplaySpec {
@@ -260,6 +265,7 @@ impl ProfileConfig {
             "stream-only".into(),
             Profile {
                 description: "Single 1920x1080@60 virtual display for streaming, physical screens off".into(),
+                hotkey: None,
                 physical: PhysicalConfig { mode: PhysicalMode::DisableAll, displays: Vec::new() },
                 virtual_displays: vec![VirtualDisplaySpec {
                     width: 1920,
@@ -378,7 +384,7 @@ pub fn capture_profile(description: String, displays: &[DisplayInfo]) -> Profile
         _ => PhysicalConfig { mode, displays: phys_specs },
     };
 
-    Profile { description, physical, virtual_displays: virt_specs }
+    Profile { description, hotkey: None, physical, virtual_displays: virt_specs }
 }
 
 #[cfg(test)]
@@ -404,6 +410,7 @@ mod tests {
     fn validate_blocks_blackout_profile() {
         let p = Profile {
             description: "bad".into(),
+            hotkey: None,
             physical: PhysicalConfig { mode: PhysicalMode::DisableAll, displays: vec![] },
             virtual_displays: vec![],
         };

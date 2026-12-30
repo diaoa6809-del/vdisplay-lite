@@ -304,6 +304,7 @@ mod tests {
     fn plan_refuses_when_no_available_displays_left() {
         let p = Profile {
             description: "custom".into(),
+            hotkey: None,
             physical: crate::profile::PhysicalConfig {
                 mode: PhysicalMode::Custom,
                 displays: vec![PhysicalDisplaySpec {

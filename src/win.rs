@@ -4,7 +4,9 @@ use std::ptr;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{HDEVINFO, SetupDiDestroyDeviceInfoList};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Registry::{HKEY, RegCloseKey};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DestroyMenu, HICON, HMENU};
 
 /// UTF-16, NUL terminated.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -15,6 +17,18 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
+}
+
+/// Copy UTF-16 string into a fixed-size NUL-terminated buffer, truncating safely if needed.
+pub fn write_wide_fixed(dst: &mut [u16], src: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let max = dst.len() - 1;
+    for (slot, ch) in dst[..max].iter_mut().zip(src.encode_utf16()) {
+        *slot = ch;
+    }
 }
 
 pub fn last_error() -> u32 {
@@ -85,5 +99,38 @@ impl DevInfoList {
 impl Drop for DevInfoList {
     fn drop(&mut self) {
         unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+    }
+}
+
+/// Owned Registry `HKEY`, closed on drop.
+pub struct OwnedHKey(pub HKEY);
+
+impl Drop for OwnedHKey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+/// Owned Win32 `HMENU`, destroyed on drop.
+pub struct OwnedMenu(pub HMENU);
+
+impl Drop for OwnedMenu {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DestroyMenu(self.0) };
+        }
+    }
+}
+
+/// Owned Win32 `HICON`, destroyed on drop.
+pub struct OwnedIcon(pub HICON);
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DestroyIcon(self.0) };
+        }
     }
 }

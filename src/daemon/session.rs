@@ -62,6 +62,14 @@ impl Session {
         &self.active
     }
 
+    pub fn desired(&self) -> usize {
+        self.desired
+    }
+
+    pub fn max_displays(&self) -> usize {
+        self.driver.max_displays()
+    }
+
     pub fn stats(&self) -> SessionStats {
         self.stats
     }
@@ -71,8 +79,17 @@ impl Session {
         if count > max {
             return Err(DriverError::LimitReached(max));
         }
+        if count > 0 && !self.driver.is_open() {
+            self.driver.open()?;
+            self.backoff.reset();
+        }
         self.desired = count;
-        self.reconcile()
+        self.reconcile()?;
+        if self.desired == 0 && self.active.is_empty() {
+            // Release driver handle while idle so background heartbeat does zero work.
+            self.driver.close();
+        }
+        Ok(())
     }
 
     fn reconcile(&mut self) -> Result<(), DriverError> {
@@ -91,7 +108,11 @@ impl Session {
     }
 
     /// One heartbeat step: ping, or attempt recovery when disconnected.
+    /// Does zero work when no virtual displays are desired or active.
     pub fn tick(&mut self) {
+        if self.desired == 0 && self.active.is_empty() {
+            return;
+        }
         let now = Instant::now();
         if !self.driver.is_open() {
             if !self.backoff.ready(now) {
