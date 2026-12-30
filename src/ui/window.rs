@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::{mem, ptr};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -196,18 +198,15 @@ fn workspace_layout(lw: f32, lh: f32) -> WorkspaceLayout {
     }
 }
 
-/// Compute a responsive, 1x-density centered content container `(cx, cy, cw, ch)` for
-/// Tabs 1 & 2 and the inline Live Tuner. Keeps all fonts, icons, buttons, and padding at
-/// true 1x physical size while fluidly expanding the layout up to `max_w` / `max_h`.
-fn content_rail(lw: f32, lh: f32, max_w: f32, max_h: f32) -> (f32, f32, f32, f32) {
+/// Compute a top-aligned, full-width fluid page container `(cx, cy, cw, ch)` matching
+/// `场景工作台` outer margins (`16px–20px`, capped at `max_w` centered on ultrawide screens).
+fn full_page_rect(lw: f32, lh: f32, max_w: f32) -> (f32, f32, f32, f32, ChromeMetrics) {
     let chrome = chrome_metrics(lh);
     let cw = (lw - chrome.outer_pad * 2.0).min(max_w).max(800.0);
     let cx = ((lw - cw) * 0.5).max(chrome.outer_pad);
-    let top_y = chrome.header_h + chrome.outer_pad;
-    let avail_h = (lh - chrome.header_h - chrome.footer_h - chrome.outer_pad * 2.0).max(460.0);
-    let ch = avail_h.min(max_h);
-    let cy = top_y + ((avail_h - ch) * 0.22).max(0.0);
-    (cx, cy, cw, ch)
+    let cy = chrome.header_h + chrome.outer_pad;
+    let ch = (lh - chrome.header_h - chrome.footer_h - chrome.outer_pad * 2.0).max(460.0);
+    (cx, cy, cw, ch, chrome)
 }
 
 const IDC_EDT_SAVE_NAME: usize = 4001;
@@ -445,7 +444,7 @@ impl GuiState {
     }
 
     fn reset_notice(&mut self) {
-        self.notice_text = "就绪 · 拖动顶部栏可移动或双击全屏，边缘可调节窗口大小".into();
+        self.notice_text = "就绪".into();
         self.notice_kind = NoticeKind::Neutral;
     }
 
@@ -469,19 +468,24 @@ impl GuiState {
         let save_r = ws.save_edit_rect;
         let save_y_vis = save_r.y - self.ws_scroll_y;
 
-        // Tab 1 Preset Editor & Tab 0 Live Tuner (max 1120px wide, 510px tall)
-        let (ed_cx, ed_cy, ed_cw, _) = content_rail(lw, lh, 1120.0, 510.0);
+        // Tab 1 Preset Editor: full-width top-aligned container (max 2400px)
+        let (ed_cx, ed_cy, ed_cw, _, _) = full_page_rect(lw, lh, MAX_CONTAINER_W);
         let ed_ox = ed_cx - 20.0;
         let ed_oy = ed_cy - 72.0;
         let desc_w = (ed_cw - 558.0).max(226.0);
+
+        // Tab 0 Live Virtual Display Tuner: full-width top-aligned container (max 1400px)
+        let (lv_cx, lv_cy, _, _, _) = full_page_rect(lw, lh, 1400.0);
+        let lv_ox = lv_cx - 20.0;
+        let lv_oy = lv_cy - 72.0;
 
         unsafe {
             MoveWindow(self.edits.save_name, si(save_r.x), si(save_y_vis), si(save_r.w), si(save_r.h), 1);
             MoveWindow(self.edits.prof_desc, si(112.0 + ed_ox), si(145.0 + ed_oy), si(desc_w), si(20.0), 1);
             MoveWindow(self.edits.ed_w, si(512.0 + ed_ox), si(305.0 + ed_oy), si(58.0), si(19.0), 1);
             MoveWindow(self.edits.ed_h, si(601.0 + ed_ox), si(305.0 + ed_oy), si(58.0), si(19.0), 1);
-            MoveWindow(self.edits.live_w, si(512.0 + ed_ox), si(191.0 + ed_oy), si(58.0), si(19.0), 1);
-            MoveWindow(self.edits.live_h, si(601.0 + ed_ox), si(191.0 + ed_oy), si(58.0), si(19.0), 1);
+            MoveWindow(self.edits.live_w, si(512.0 + lv_ox), si(191.0 + lv_oy), si(58.0), si(19.0), 1);
+            MoveWindow(self.edits.live_h, si(601.0 + lv_ox), si(191.0 + lv_oy), si(58.0), si(19.0), 1);
         }
         self.sync_edit_visibility();
     }
@@ -812,7 +816,7 @@ pub fn create_main_window(
         uptime: StatusUptimeCard::new(),
         sw_autostart: ToggleSwitch::new(init_auto),
         sw_service: ToggleSwitch::new(init_svc == ServiceState::Running),
-        notice_text: "就绪 · 拖动顶部栏可移动或双击全屏，边缘可调节窗口大小".into(),
+        notice_text: "就绪".into(),
         notice_kind: NoticeKind::Neutral,
         pending_notice: Arc::new(Mutex::new(None)),
         hover: None,
@@ -1012,17 +1016,9 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     match msg {
         WM_ERASEBKGND => 1,
         WM_NCCALCSIZE => {
-            if wparam != 0 {
-                if unsafe { IsZoomed(hwnd) } != 0 {
-                    let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
-                    let pad = unsafe { GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) };
-                    params.rgrc[0].left += pad;
-                    params.rgrc[0].top += pad;
-                    params.rgrc[0].right -= pad;
-                    params.rgrc[0].bottom -= pad;
-                }
-                return 0;
-            }
+            // Because WM_GETMINMAXINFO already bounds maximized windows strictly to rcWork,
+            // returning 0 without frame-padding insets keeps client content 100% flush with
+            // monitor edges (zero 8px black gap on left/right/bottom) while respecting the taskbar.
             0
         }
         WM_GETMINMAXINFO => {
@@ -1044,6 +1040,20 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             0
         }
         WM_SIZE => {
+            // Disable DWM rounded corners when maximized so all 4 edges sit 100% flush
+            let corner_pref = if unsafe { IsZoomed(hwnd) } != 0 {
+                DWMWCP_DONOTROUND
+            } else {
+                DWMWCP_ROUND
+            };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    &corner_pref as *const _ as *const _,
+                    mem::size_of_val(&corner_pref) as u32,
+                );
+            }
             state.layout_edits();
             unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             0
@@ -1736,16 +1746,7 @@ fn paint_gui(state: &mut GuiState) {
     let brand_ic = r(18.0, brand_y, 30.0, 30.0);
     c.fill_rounded(brand_ic, s(8.0), theme.accent);
     draw_icon(&c, Icon::Monitor, brand_ic.x + brand_ic.w * 0.5, brand_ic.y + brand_ic.h * 0.5, s(17.0), 1.8 * scale, Argb::rgb(255, 255, 255));
-    c.draw_text("虚拟显示器控制台", r(56.0, brand_y - 4.0, 152.0, 20.0), state.fonts.brand, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    let drv_ok = state.status.driver_version.is_some();
-    let drv_txt = match &state.status.driver_version {
-        Some(v) => format!("Parsec 驱动 {v} · 正常"),
-        None => "驱动未就绪".into(),
-    };
-    let drv_col = if drv_ok { theme.mint } else { theme.danger };
-    c.fill_circle(s(61.0), s(brand_y + 24.0), s(3.5), drv_col);
-    c.draw_text(&drv_txt, r(70.0, brand_y + 15.0, 156.0, 18.0), state.fonts.small, drv_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("虚拟显示器控制台", r(56.0, brand_y, 160.0, 30.0), state.fonts.brand, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Center: 3-tab navigation (centered across current window width)
     let tab_h = if chrome.short { 34.0 } else { 36.0 };
@@ -2055,14 +2056,14 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
 
 fn paint_live_display_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
     let scale = state.dpi as f32 / 96.0;
-    let (cx, cy, cw, _) = content_rail(lw, lh, 1120.0, 510.0);
+    let (cx, cy, cw, ch, _) = full_page_rect(lw, lh, 1400.0);
     let ox = cx - 20.0;
     let oy = cy - 72.0;
     let ew = cw - 800.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x + ox), s(y + oy), s(w), s(h));
 
-    let card = r(20.0, 72.0, cw, 510.0);
+    let card = r(20.0, 72.0, cw, ch);
     c.draw_card_shadow(card, s(14.0), theme.shadow);
     c.fill_rounded(card, s(14.0), theme.surface);
     c.stroke_rounded(card, s(14.0), 1.0, theme.line);
@@ -2088,7 +2089,9 @@ fn paint_live_display_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32,
 
     c.draw_text("直接修改当前活动虚拟屏的分辨率、刷新率、旋转角度、DPI 缩放与摆放位置，点击下方「立即应用」即时生效：", r(36.0, 138.0, 768.0 + ew, 22.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    let panel = r(36.0, 168.0, 768.0 + ew, 336.0);
+    let footer_y = 72.0 + ch - 52.0;
+    let panel_h = (footer_y - 14.0 - 168.0).max(296.0);
+    let panel = r(36.0, 168.0, 768.0 + ew, panel_h);
     c.fill_rounded(panel, s(12.0), theme.surface_2);
     c.stroke_rounded(panel, s(12.0), 1.0, theme.line);
 
@@ -2179,28 +2182,28 @@ fn paint_live_display_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32,
     c.draw_text(&sum, r(52.0, 392.0, 736.0, 24.0), state.fonts.body_bold, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     c.draw_text("提示：如需长期复用当前布局，应用后返回工作台右下角「另存当前布局」即可保存为预设。", r(52.0, 424.0, 736.0, 22.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Bottom action bar
-    let cancel_r = r(566.0 + ew, 526.0, 88.0, 36.0);
+    // Bottom action bar pinned to bottom of card
+    let cancel_r = r(566.0 + ew, footer_y, 88.0, 36.0);
     draw_button(c, cancel_r, "取消返回", None, BtnStyle::Secondary, state.hover == Some(HitId::LiveBack), state.pressed == Some(HitId::LiveBack), false, false, state.fonts.body, scale, theme);
     state.hit_rects.push((HitId::LiveBack, cancel_r));
 
-    let apply_r = r(664.0 + ew, 526.0, 140.0, 36.0);
+    let apply_r = r(664.0 + ew, footer_y, 140.0, 36.0);
     draw_button(c, apply_r, "立即应用到虚拟屏", Some(Icon::Check), BtnStyle::Primary, state.hover == Some(HitId::LiveApply), state.pressed == Some(HitId::LiveApply), false, false, state.fonts.body_bold, scale, theme);
     state.hit_rects.push((HitId::LiveApply, apply_r));
 }
 
-// ---------------------------------------------------------------- Tab 1: 预设参数编辑 (Dedicated Top-Level Visual Editor)
+// ---------------------------------------------------------------- Tab 1: 预设参数编辑 (Full-Width, Full-Height Visual Editor)
 
 fn paint_tab_preset_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
     let scale = state.dpi as f32 / 96.0;
-    let (cx, cy, cw, _) = content_rail(lw, lh, 1120.0, 510.0);
+    let (cx, cy, cw, ch, _) = full_page_rect(lw, lh, MAX_CONTAINER_W);
     let ox = cx - 20.0;
     let oy = cy - 72.0;
     let ew = cw - 800.0;
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x + ox), s(y + oy), s(w), s(h));
 
-    let card = r(20.0, 72.0, cw, 510.0);
+    let card = r(20.0, 72.0, cw, ch);
     c.draw_card_shadow(card, s(14.0), theme.shadow);
     c.fill_rounded(card, s(14.0), theme.surface);
     c.stroke_rounded(card, s(14.0), 1.0, theme.line);
@@ -2304,8 +2307,10 @@ fn paint_tab_preset_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, t
         state.hit_rects.push((HitId::EdVirtRemove, rm_vr));
     }
 
-    // Recessed parameter box
-    let panel = r(36.0, 279.0, 768.0 + ew, 232.0);
+    // Recessed flex: 1 parameter box stretching to pinned bottom action bar
+    let footer_y = 72.0 + ch - 52.0;
+    let panel_h = (footer_y - 16.0 - 279.0).max(220.0);
+    let panel = r(36.0, 279.0, 768.0 + ew, panel_h);
     c.fill_rounded(panel, s(12.0), theme.surface_2);
     c.stroke_rounded(panel, s(12.0), 1.0, theme.line);
 
@@ -2398,7 +2403,46 @@ fn paint_tab_preset_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, t
             pl_txt,
             if v.primary { " · 设为主屏" } else { "" }
         );
-        c.draw_text(&sum, r(52.0, 474.0, 736.0, 24.0), state.fonts.small, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        c.draw_text(&sum, r(52.0, 474.0, 736.0 + ew, 24.0), state.fonts.small, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // On tall/wide viewports, render a 2-column virtual display overview grid below the form
+        if virt_len > 0 && panel_h >= 326.0 {
+            let grid_y = 514.0;
+            let grid_w = 736.0 + ew;
+            c.draw_line(s(52.0 + ox), s(grid_y - 8.0 + oy), s(52.0 + grid_w + ox), s(grid_y - 8.0 + oy), 1.0, theme.line);
+            c.draw_text("本预设虚拟显示器一览（点击卡片切换编辑）", r(52.0, grid_y, grid_w, 20.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let cols = if cw >= 1100.0 { 2usize } else { 1usize };
+            let col_gap = 12.0;
+            let card_w = if cols == 2 { (grid_w - col_gap) * 0.5 } else { grid_w };
+            let card_h = 54.0;
+            let all_v = state.editor.as_ref().map(|e| e.draft.virtual_displays.clone()).unwrap_or_default();
+            for (vi, vd) in all_v.iter().enumerate() {
+                let row = vi / cols;
+                let col = vi % cols;
+                let cy_card = grid_y + 26.0 + row as f32 * (card_h + 10.0);
+                if cy_card + card_h > 279.0 + panel_h - 12.0 {
+                    break;
+                }
+                let cx_card = 52.0 + col as f32 * (card_w + col_gap);
+                let vr = r(cx_card, cy_card, card_w, card_h);
+                let is_sel = vi == sel_v;
+                let is_hov = state.hover == Some(HitId::EdVirtTab(vi));
+                c.fill_rounded(vr, s(10.0), if is_sel { theme.accent_soft } else if is_hov { theme.surface } else { theme.surface });
+                c.stroke_rounded(vr, s(10.0), if is_sel { 1.8 } else { 1.0 }, if is_sel { theme.accent } else if is_hov { theme.line_2 } else { theme.line });
+                let title_v = format!("虚拟屏 {}{}", vi + 1, if vd.primary { " · 主屏" } else { "" });
+                let detail_v = format!(
+                    "{}×{} @ {}Hz · 旋转 {}° · 缩放 {}",
+                    vd.width,
+                    vd.height,
+                    vd.refresh_hz.unwrap_or(60),
+                    vd.rotation,
+                    vd.dpi_scale.map(|d| format!("{d}%")).unwrap_or_else(|| "自动".into())
+                );
+                c.draw_text(&title_v, r(cx_card + 14.0, cy_card + 6.0, card_w - 28.0, 20.0), state.fonts.body_bold, if is_sel { theme.accent } else { theme.ink }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                c.draw_text(&detail_v, r(cx_card + 14.0, cy_card + 28.0, card_w - 28.0, 18.0), state.fonts.mono, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                state.hit_rects.push((HitId::EdVirtTab(vi), vr));
+            }
+        }
     } else {
         c.draw_text(
             "当前场景不含虚拟显示器（纯物理屏模式）。\n如需添加扩展屏或调试屏，请点击上方「+ 添加虚拟屏」。",
@@ -2409,18 +2453,18 @@ fn paint_tab_preset_editor(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, t
         );
     }
 
-    // Bottom action bar
-    c.draw_text("保存时自动校验防黑屏规则；特殊非标分辨率可点「写入驱动非标」", r(36.0, 534.0, 440.0 + ew, 24.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Bottom action bar pinned to bottom of card
+    c.draw_text("保存时自动校验防黑屏规则；特殊非标分辨率可点「写入驱动非标」", r(36.0, footer_y + 6.0, 440.0 + ew, 24.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    let reset_r = r(492.0 + ew, 528.0, 76.0, 36.0);
+    let reset_r = r(492.0 + ew, footer_y, 76.0, 36.0);
     draw_button(c, reset_r, "重置", None, BtnStyle::Secondary, state.hover == Some(HitId::EdReset), state.pressed == Some(HitId::EdReset), false, false, state.fonts.body, scale, theme);
     state.hit_rects.push((HitId::EdReset, reset_r));
 
-    let save_r = r(576.0 + ew, 528.0, 100.0, 36.0);
+    let save_r = r(576.0 + ew, footer_y, 100.0, 36.0);
     draw_button(c, save_r, "保存修改", Some(Icon::Save), BtnStyle::Secondary, state.hover == Some(HitId::EdSave), state.pressed == Some(HitId::EdSave), false, false, state.fonts.body_bold, scale, theme);
     state.hit_rects.push((HitId::EdSave, save_r));
 
-    let apply_r = r(684.0 + ew, 528.0, 120.0, 36.0);
+    let apply_r = r(684.0 + ew, footer_y, 120.0, 36.0);
     draw_button(c, apply_r, "保存并应用", Some(Icon::Check), BtnStyle::Primary, state.hover == Some(HitId::EdSaveAndApply), state.pressed == Some(HitId::EdSaveAndApply), false, false, state.fonts.body_bold, scale, theme);
     state.hit_rects.push((HitId::EdSaveAndApply, apply_r));
 }
@@ -2550,11 +2594,13 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
 
-    let (cx, cy, cw, _) = content_rail(lw, lh, 1200.0, 510.0);
+    let (cx, cy, cw, ch, chrome) = full_page_rect(lw, lh, MAX_CONTAINER_W);
     let top_y = cy;
-    let half_w = (cw - 14.0) * 0.5;
-    let lower_y = top_y + 188.0;
-    let lower_h = 322.0;
+    let top_h = if chrome.short { 164.0 } else { 174.0 };
+    let gap = chrome.gap;
+    let half_w = (cw - gap) * 0.5;
+    let lower_y = top_y + top_h + gap;
+    let lower_h = (ch - top_h - gap).clamp(312.0, 380.0);
 
     let drv_ok = state.status.driver_version.is_some();
     let headline = match &state.status.driver_version {
@@ -2572,7 +2618,7 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
     };
     state.uptime.draw(
         c,
-        r(cx, top_y, cw, 174.0),
+        r(cx, top_y, cw, top_h),
         drv_ok,
         &headline,
         &subline,
@@ -2584,15 +2630,17 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
         theme,
     );
 
+    let pad = chrome.card_pad;
     let sw_card = r(cx, lower_y, half_w, lower_h);
     c.draw_card_shadow(sw_card, s(14.0), theme.shadow);
     c.fill_rounded(sw_card, s(14.0), theme.surface);
     c.stroke_rounded(sw_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("系统驻留与后台保活", r(cx + 16.0, lower_y + 14.0, 240.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("系统驻留与后台保活", r(cx + pad, lower_y + 14.0, half_w - pad * 2.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    let row_w = half_w - 32.0;
-    let row1 = r(cx + 16.0, lower_y + 50.0, row_w, 112.0);
+    let row_w = half_w - pad * 2.0;
+    let row1_h = 112.0;
+    let row1 = r(cx + pad, lower_y + 50.0, row_w, row1_h);
     c.fill_rounded(row1, s(12.0), theme.surface_2);
     c.stroke_rounded(row1, s(12.0), 1.0, theme.line);
     c.draw_text("开机自动启动", Rect::new(row1.x + s(16.0), row1.y + s(18.0), row1.w - s(104.0), s(22.0)), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -2606,7 +2654,9 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
     state.sw_autostart.draw(c, sw1_r, state.focus == FocusZone::SwitchAutostart, scale, theme);
     state.hit_rects.push((HitId::SwitchAutostart, sw1_r));
 
-    let row2 = r(cx + 16.0, lower_y + 178.0, row_w, 126.0);
+    let row2_y = lower_y + 50.0 + row1_h + 14.0;
+    let row2_h = (lower_y + lower_h - pad - row2_y).max(122.0);
+    let row2 = r(cx + pad, row2_y, row_w, row2_h);
     c.fill_rounded(row2, s(12.0), theme.surface_2);
     c.stroke_rounded(row2, s(12.0), 1.0, theme.line);
     c.draw_text("后台保活服务（锁屏不断屏）", Rect::new(row2.x + s(16.0), row2.y + s(16.0), row2.w - s(104.0), s(22.0)), state.fonts.body_bold, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -2614,20 +2664,20 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
         "当前状态：{}\n在系统会话 0 维持驱动心跳，锁屏或注销时远控不黑屏。\n切换开关将弹出管理员授权安装或卸载服务。",
         state.service_state
     );
-    c.draw_text(&svc_sub, Rect::new(row2.x + s(16.0), row2.y + s(42.0), row2.w - s(104.0), s(74.0)), state.fonts.small, if state.sw_service.on { theme.mint } else { theme.ink_2 }, DT_LEFT | DT_WORDBREAK);
+    c.draw_text(&svc_sub, Rect::new(row2.x + s(16.0), row2.y + s(42.0), row2.w - s(104.0), (row2.h - s(52.0)).max(s(66.0))), state.fonts.small, if state.sw_service.on { theme.mint } else { theme.ink_2 }, DT_LEFT | DT_WORDBREAK);
     let sw2_r = Rect::new(row2.right() - s(76.0), row2.y + (row2.h - s(32.0)) * 0.5, s(60.0), s(32.0));
     state.sw_service.draw(c, sw2_r, state.focus == FocusZone::SwitchService, scale, theme);
     state.hit_rects.push((HitId::SwitchService, sw2_r));
 
-    let hx = cx + half_w + 14.0;
+    let hx = cx + half_w + gap;
     let hook_card = r(hx, lower_y, half_w, lower_h);
     c.draw_card_shadow(hook_card, s(14.0), theme.shadow);
     c.fill_rounded(hook_card, s(14.0), theme.surface);
     c.stroke_rounded(hook_card, s(14.0), 1.0, theme.line);
 
-    let hi = hx + 18.0;
-    let inner_w = half_w - 36.0;
-    let cmd_w = inner_w - 68.0;
+    let hi = hx + pad;
+    let inner_w = half_w - pad * 2.0;
+    let cmd_w = inner_w - 72.0;
     c.draw_text("Sunshine / Moonlight 串流联动", r(hi, lower_y + 14.0, inner_w, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     c.draw_text("复制到串流软件的应用钩子中，自动切换单虚拟屏：", r(hi, lower_y + 40.0, inner_w, 18.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -2635,8 +2685,8 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
     let do_box = r(hi, lower_y + 88.0, cmd_w, 38.0);
     c.fill_rounded(do_box, s(9.0), theme.surface_2);
     c.stroke_rounded(do_box, s(9.0), 1.0, theme.line);
-    c.draw_text("vdisplay-lite.exe profile stream-only", Rect::new(do_box.x + s(8.0), do_box.y, do_box.w - s(16.0), do_box.h), state.fonts.mono, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let copy1 = r(hi + cmd_w + 6.0, lower_y + 88.0, 62.0, 38.0);
+    c.draw_text("vdisplay-lite.exe profile stream-only", Rect::new(do_box.x + s(10.0), do_box.y, do_box.w - s(20.0), do_box.h), state.fonts.mono, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let copy1 = r(hi + cmd_w + 6.0, lower_y + 88.0, 66.0, 38.0);
     draw_button(c, copy1, "复制", Some(Icon::Copy), BtnStyle::Secondary, state.hover == Some(HitId::CopyDoCmd), state.pressed == Some(HitId::CopyDoCmd), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::CopyDoCmd, copy1));
 
@@ -2644,16 +2694,18 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
     let undo_box = r(hi, lower_y + 162.0, cmd_w, 38.0);
     c.fill_rounded(undo_box, s(9.0), theme.surface_2);
     c.stroke_rounded(undo_box, s(9.0), 1.0, theme.line);
-    c.draw_text("vdisplay-lite.exe profile desktop", Rect::new(undo_box.x + s(8.0), undo_box.y, undo_box.w - s(16.0), undo_box.h), state.fonts.mono, theme.mint, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let copy2 = r(hi + cmd_w + 6.0, lower_y + 162.0, 62.0, 38.0);
+    c.draw_text("vdisplay-lite.exe profile desktop", Rect::new(undo_box.x + s(10.0), undo_box.y, undo_box.w - s(20.0), undo_box.h), state.fonts.mono, theme.mint, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let copy2 = r(hi + cmd_w + 6.0, lower_y + 162.0, 66.0, 38.0);
     draw_button(c, copy2, "复制", Some(Icon::Copy), BtnStyle::Secondary, state.hover == Some(HitId::CopyUndoCmd), state.pressed == Some(HitId::CopyUndoCmd), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::CopyUndoCmd, copy2));
 
-    let note = r(hi, lower_y + 216.0, inner_w, 88.0);
+    let note_y = lower_y + 216.0;
+    let note_h = (lower_y + lower_h - pad - note_y).max(76.0);
+    let note = r(hi, note_y, inner_w, note_h);
     c.fill_rounded(note, s(10.0), theme.surface_2);
     c.draw_text(
-        "说明：点击「复制」会自动填入本程序完整绝对路径。\n只要托盘或后台服务处于运行状态，串流钩子命令会通过\n本地管道即时切换并退出，结束串流后原样还原物理高刷。",
-        note.inset(s(11.0)),
+        "说明：点击「复制」会自动填入本程序完整绝对路径。只要托盘或后台服务处于运行状态，串流钩子命令会通过本地管道即时切换并退出，结束串流后原样还原物理高刷。",
+        note.inset(s(12.0)),
         state.fonts.small,
         theme.ink_2,
         DT_LEFT | DT_WORDBREAK,
