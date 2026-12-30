@@ -30,6 +30,9 @@ compile_commands.json
 *.log
 config.local.json
 
+# Local documentation
+docs/
+
 # Environment variables & sensitive keys
 .env
 .env.*
