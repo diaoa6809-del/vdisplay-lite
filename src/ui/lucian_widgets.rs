@@ -113,6 +113,7 @@ pub struct ProfileRadioDeck {
     pub items: Vec<ProfileCardItem>,
     pub selected: usize,
     pub scroll: usize,
+    pub visible_count: usize,
     pub active_key: Option<String>,
 }
 
@@ -120,7 +121,17 @@ pub const VISIBLE_PROFILES: usize = 4;
 
 impl ProfileRadioDeck {
     pub fn new() -> Self {
-        Self { items: Vec::new(), selected: 0, scroll: 0, active_key: None }
+        Self { items: Vec::new(), selected: 0, scroll: 0, visible_count: VISIBLE_PROFILES, active_key: None }
+    }
+
+    pub fn set_visible_count(&mut self, count: usize) {
+        self.visible_count = count.max(1);
+        let max_scroll = self.items.len().saturating_sub(self.visible_count);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub fn is_scrollable(&self) -> bool {
+        self.items.len() > self.visible_count
     }
 
     pub fn select(&mut self, idx: usize) {
@@ -132,25 +143,25 @@ impl ProfileRadioDeck {
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
-        if self.items.len() <= VISIBLE_PROFILES {
+        if self.items.len() <= self.visible_count {
             self.scroll = 0;
             return;
         }
-        let max_scroll = self.items.len() - VISIBLE_PROFILES;
+        let max_scroll = self.items.len() - self.visible_count;
         self.scroll = (self.scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
     }
 
     pub fn ensure_selected_visible(&mut self) {
-        if self.items.len() <= VISIBLE_PROFILES {
+        if self.items.len() <= self.visible_count {
             self.scroll = 0;
             return;
         }
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + VISIBLE_PROFILES {
-            self.scroll = self.selected + 1 - VISIBLE_PROFILES;
+        } else if self.selected >= self.scroll + self.visible_count {
+            self.scroll = self.selected + 1 - self.visible_count;
         }
-        let max_scroll = self.items.len().saturating_sub(VISIBLE_PROFILES);
+        let max_scroll = self.items.len().saturating_sub(self.visible_count);
         self.scroll = self.scroll.min(max_scroll);
     }
 
@@ -165,7 +176,7 @@ impl ProfileRadioDeck {
 
     pub fn visible_range(&self) -> std::ops::Range<usize> {
         let start = self.scroll.min(self.items.len());
-        let end = (start + VISIBLE_PROFILES).min(self.items.len());
+        let end = (start + self.visible_count).min(self.items.len());
         start..end
     }
 
@@ -188,7 +199,7 @@ impl ProfileRadioDeck {
         theme: &Theme,
     ) {
         let range = self.visible_range();
-        let has_scroll = self.items.len() > VISIBLE_PROFILES;
+        let has_scroll = self.is_scrollable();
 
         for (vis_row, i) in range.enumerate() {
             let item = &self.items[i];
@@ -268,14 +279,15 @@ impl ProfileRadioDeck {
             }
         }
 
-        // Clean vertical scrollbar track + thumb when > 4 profiles
+        // Clean vertical scrollbar track + thumb when items exceed visible slots
         if has_scroll {
-            let total_h = VISIBLE_PROFILES as f32 * card_h + (VISIBLE_PROFILES - 1) as f32 * gap;
+            let vis = self.visible_count.max(1);
+            let total_h = (vis as f32 * card_h + (vis - 1) as f32 * gap).min(area.h);
             let track = Rect::new(area.right() - 5.0 * scale, area.y, 4.0 * scale, total_h);
             c.fill_rounded(track, 2.0 * scale, theme.surface_3);
-            let frac = VISIBLE_PROFILES as f32 / self.items.len() as f32;
+            let frac = vis as f32 / self.items.len() as f32;
             let thumb_h = (total_h * frac).max(24.0 * scale);
-            let max_scroll = (self.items.len() - VISIBLE_PROFILES) as f32;
+            let max_scroll = (self.items.len() - vis).max(1) as f32;
             let thumb_y = track.y + (total_h - thumb_h) * (self.scroll as f32 / max_scroll);
             c.fill_rounded(Rect::new(track.x, thumb_y, track.w, thumb_h), 2.0 * scale, theme.ink_3);
         }

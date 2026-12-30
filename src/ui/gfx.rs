@@ -137,6 +137,31 @@ impl Canvas {
         }
     }
 
+    /// Clip both GDI+ vector primitives and GDI ClearType text to `r`.
+    pub fn set_clip(&self, r: Rect) {
+        unsafe {
+            GdipSetClipRect(self.gp, r.x, r.y, r.w, r.h, CombineModeReplace);
+            let rgn = CreateRectRgn(
+                r.x.floor() as i32,
+                r.y.floor() as i32,
+                (r.x + r.w).ceil() as i32,
+                (r.y + r.h).ceil() as i32,
+            );
+            if !rgn.is_null() {
+                SelectClipRgn(self.mem_dc, rgn);
+                DeleteObject(rgn as _);
+            }
+        }
+    }
+
+    /// Clear clipping on both GDI+ and GDI contexts.
+    pub fn reset_clip(&self) {
+        unsafe {
+            GdipResetClip(self.gp);
+            SelectClipRgn(self.mem_dc, ptr::null_mut());
+        }
+    }
+
     pub fn fill_rounded(&self, r: Rect, radius: f32, color: Argb) {
         let Some(path) = rounded_path(r, radius) else { return };
         unsafe {

@@ -38,8 +38,7 @@ use crate::ui::autostart;
 use crate::ui::backend::Backend;
 use crate::ui::gfx::{Canvas, GdiPlusGuard, Icon, Rect, draw_icon};
 use crate::ui::lucian_widgets::{
-    BtnStyle, ProfileCardItem, ProfileRadioDeck, SegmentedTabs, StatusUptimeCard, ToggleSwitch, VISIBLE_PROFILES,
-    draw_button,
+    BtnStyle, ProfileCardItem, ProfileRadioDeck, SegmentedTabs, StatusUptimeCard, ToggleSwitch, draw_button,
 };
 use crate::ui::theme::{Argb, LIGHT, Theme};
 use crate::win::{OwnedIcon, last_error, shell_elevate_self, wide};
@@ -53,18 +52,161 @@ pub const WM_GUI_SELECT_TAB: u32 = WM_USER + 43;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const CF_UNICODETEXT: u32 = 13;
 
-const BASE_CLIENT_W: i32 = 840;
-const BASE_CLIENT_H: i32 = 640;
+const MIN_CLIENT_W: i32 = 960;
+const MIN_CLIENT_H: i32 = 640;
+const INIT_CLIENT_W: i32 = 1040;
+const INIT_CLIENT_H: i32 = 680;
+const MAX_CONTAINER_W: f32 = 2400.0;
 
-/// Compute a responsive, 1x-density centered content container `(cx, cy, cw, ch)` for the
-/// current logical window size `(lw, lh)`. Keeps all fonts, icons, buttons, and padding at
+#[derive(Debug, Clone, Copy)]
+struct ChromeMetrics {
+    short: bool,
+    header_h: f32,
+    footer_h: f32,
+    outer_pad: f32,
+    card_pad: f32,
+    gap: f32,
+}
+
+/// Height-adaptive chrome & spacing metrics (`lh < 760` compresses chrome for 720p/768p laptops).
+fn chrome_metrics(lh: f32) -> ChromeMetrics {
+    if lh < 760.0 {
+        ChromeMetrics {
+            short: true,
+            header_h: 50.0,
+            footer_h: 40.0,
+            outer_pad: 16.0,
+            card_pad: 14.0,
+            gap: 12.0,
+        }
+    } else {
+        ChromeMetrics {
+            short: false,
+            header_h: 58.0,
+            footer_h: 46.0,
+            outer_pad: 20.0,
+            card_pad: 18.0,
+            gap: 16.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceMode {
+    /// width < 1200: Top topology canvas + bottom profiles/actions (with vertical viewport scroll if needed)
+    Compact,
+    /// 1200 <= width < 1920: Left topology canvas + Right fixed control column (380..420px)
+    TwoColumn,
+    /// width >= 1920: Left topology canvas + Right widened control column (460..520px), outer max-w 2400px
+    WideTwoColumn,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorkspaceLayout {
+    mode: WorkspaceMode,
+    chrome: ChromeMetrics,
+    vp_top: f32,
+    vp_bot: f32,
+    hero_rect: Rect,
+    profiles_rect: Rect,
+    actions_rect: Rect,
+    save_edit_rect: Rect,
+    max_main_scroll: f32,
+}
+
+/// Single source of truth for Tab 0 (`场景工作台`) responsive layout in logical pixels (100%-200% DPI).
+fn workspace_layout(lw: f32, lh: f32) -> WorkspaceLayout {
+    let chrome = chrome_metrics(lh);
+    let vp_top = chrome.header_h;
+    let vp_bot = (lh - chrome.footer_h).max(vp_top + 200.0);
+    let vp_h = vp_bot - vp_top;
+
+    let cw = (lw - chrome.outer_pad * 2.0).min(MAX_CONTAINER_W).max(320.0);
+    let cx = ((lw - cw) * 0.5).max(chrome.outer_pad);
+    let cy = vp_top + chrome.outer_pad;
+    let avail_h = (vp_h - chrome.outer_pad * 2.0).max(200.0);
+    let actions_h = if chrome.short { 250.0 } else { 274.0 };
+
+    let (mode, hero_rect, profiles_rect, actions_rect, max_main_scroll) = if lw < 1200.0 {
+        // Breakpoint 1: Compact (< 1200px) — Top canvas + Bottom profiles & actions
+        let hero_h = if chrome.short {
+            (avail_h * 0.48).clamp(280.0, 300.0)
+        } else {
+            (avail_h * 0.48).clamp(290.0, 340.0)
+        };
+        let hero = Rect::new(cx, cy, cw, hero_h);
+        let row2_y = cy + hero_h + chrome.gap;
+
+        if lw >= 960.0 {
+            let right_w = 280.0;
+            let left_w = (cw - right_w - chrome.gap).max(300.0);
+            let bottom_h = (avail_h - hero_h - chrome.gap).max(actions_h);
+            let prof = Rect::new(cx, row2_y, left_w, bottom_h);
+            let act = Rect::new(cx + left_w + chrome.gap, row2_y, right_w, bottom_h);
+            let total_h = hero_h + chrome.gap + bottom_h;
+            (WorkspaceMode::Compact, hero, prof, act, (total_h - avail_h).max(0.0))
+        } else {
+            // Defensive vertical stack if viewport is ever narrower than 960px
+            let prof_h = 264.0;
+            let prof = Rect::new(cx, row2_y, cw, prof_h);
+            let act = Rect::new(cx, row2_y + prof_h + chrome.gap, cw, actions_h);
+            let total_h = hero_h + chrome.gap + prof_h + chrome.gap + actions_h;
+            (WorkspaceMode::Compact, hero, prof, act, (total_h - avail_h).max(0.0))
+        }
+    } else if lw < 1920.0 {
+        // Breakpoint 2: Standard Widescreen (1200..1920px) — 2-column viewport-filling layout
+        let right_w = (cw * 0.28).clamp(380.0, 420.0);
+        let left_w = (cw - right_w - chrome.gap).max(400.0);
+        let rx = cx + left_w + chrome.gap;
+        let hero = Rect::new(cx, cy, left_w, avail_h);
+        let act = Rect::new(rx, cy + avail_h - actions_h, right_w, actions_h);
+        let prof_h = (avail_h - actions_h - chrome.gap).max(160.0);
+        let prof = Rect::new(rx, cy, right_w, prof_h);
+        (WorkspaceMode::TwoColumn, hero, prof, act, 0.0)
+    } else {
+        // Breakpoint 3: 2K / 4K / Ultrawide (>= 1920px) — Widened right column, outer max-w 2400px
+        let right_w = (cw * 0.26).clamp(460.0, 520.0);
+        let left_w = (cw - right_w - chrome.gap).max(600.0);
+        let rx = cx + left_w + chrome.gap;
+        let hero = Rect::new(cx, cy, left_w, avail_h);
+        let act = Rect::new(rx, cy + avail_h - actions_h, right_w, actions_h);
+        let prof_h = (avail_h - actions_h - chrome.gap).max(180.0);
+        let prof = Rect::new(rx, cy, right_w, prof_h);
+        (WorkspaceMode::WideTwoColumn, hero, prof, act, 0.0)
+    };
+
+    // Exact native EDIT position inside `actions_rect`
+    let pad = chrome.card_pad;
+    let inner_w = (actions_rect.w - pad * 2.0).max(180.0);
+    let save_btn_w = 72.0;
+    let edt_frame_w = (inner_w - save_btn_w - 6.0).max(80.0);
+    let save_row_y = if chrome.short { actions_rect.y + 162.0 } else { actions_rect.y + 178.0 };
+    let save_edit_rect = Rect::new(actions_rect.x + pad + 8.0, save_row_y + 4.0, (edt_frame_w - 14.0).max(60.0), 20.0);
+
+    WorkspaceLayout {
+        mode,
+        chrome,
+        vp_top,
+        vp_bot,
+        hero_rect,
+        profiles_rect,
+        actions_rect,
+        save_edit_rect,
+        max_main_scroll,
+    }
+}
+
+/// Compute a responsive, 1x-density centered content container `(cx, cy, cw, ch)` for
+/// Tabs 1 & 2 and the inline Live Tuner. Keeps all fonts, icons, buttons, and padding at
 /// true 1x physical size while fluidly expanding the layout up to `max_w` / `max_h`.
 fn content_rail(lw: f32, lh: f32, max_w: f32, max_h: f32) -> (f32, f32, f32, f32) {
-    let cw = (lw - 40.0).min(max_w).max(800.0);
-    let cx = ((lw - cw) * 0.5).max(20.0);
-    let avail_h = (lh - 130.0).max(510.0);
+    let chrome = chrome_metrics(lh);
+    let cw = (lw - chrome.outer_pad * 2.0).min(max_w).max(800.0);
+    let cx = ((lw - cw) * 0.5).max(chrome.outer_pad);
+    let top_y = chrome.header_h + chrome.outer_pad;
+    let avail_h = (lh - chrome.header_h - chrome.footer_h - chrome.outer_pad * 2.0).max(460.0);
     let ch = avail_h.min(max_h);
-    let cy = 72.0 + ((avail_h - ch) * 0.22).max(0.0);
+    let cy = top_y + ((avail_h - ch) * 0.22).max(0.0);
     (cx, cy, cw, ch)
 }
 
@@ -290,6 +432,7 @@ struct GuiState {
     hover: Option<HitId>,
     pressed: Option<HitId>,
     focus: FocusZone,
+    ws_scroll_y: f32,
     tracking_mouse: bool,
     hit_rects: Vec<(HitId, Rect)>,
 }
@@ -316,16 +459,15 @@ impl GuiState {
             return;
         }
         let scale = self.dpi as f32 / 96.0;
-        let lw = (cw_px as f32 / scale).max(BASE_CLIENT_W as f32);
-        let lh = (ch_px as f32 / scale).max(BASE_CLIENT_H as f32);
+        let lw = (cw_px as f32 / scale).max(MIN_CLIENT_W as f32);
+        let lh = (ch_px as f32 / scale).max(MIN_CLIENT_H as f32);
         let si = |v: f32| (v * scale).round() as i32;
 
-        // Tab 0 bottom-right action card (`save_name` inside 266px right card)
-        let (ws_cx, ws_cy, ws_cw, ws_ch) = content_rail(lw, lh, 1360.0, 790.0);
-        let right_x = ws_cx + ws_cw - 266.0;
-        let bottom_row_y = ws_cy + ws_ch - 276.0;
-        let save_x = right_x + 24.0;
-        let save_y = bottom_row_y + 185.0;
+        // Tab 0 responsive workspace (`save_name` inside `快捷操作` card, accounting for Compact scroll)
+        let ws = workspace_layout(lw, lh);
+        self.ws_scroll_y = self.ws_scroll_y.clamp(0.0, ws.max_main_scroll);
+        let save_r = ws.save_edit_rect;
+        let save_y_vis = save_r.y - self.ws_scroll_y;
 
         // Tab 1 Preset Editor & Tab 0 Live Tuner (max 1120px wide, 510px tall)
         let (ed_cx, ed_cy, ed_cw, _) = content_rail(lw, lh, 1120.0, 510.0);
@@ -334,13 +476,14 @@ impl GuiState {
         let desc_w = (ed_cw - 558.0).max(226.0);
 
         unsafe {
-            MoveWindow(self.edits.save_name, si(save_x), si(save_y), si(142.0), si(20.0), 1);
+            MoveWindow(self.edits.save_name, si(save_r.x), si(save_y_vis), si(save_r.w), si(save_r.h), 1);
             MoveWindow(self.edits.prof_desc, si(112.0 + ed_ox), si(145.0 + ed_oy), si(desc_w), si(20.0), 1);
             MoveWindow(self.edits.ed_w, si(512.0 + ed_ox), si(305.0 + ed_oy), si(58.0), si(19.0), 1);
             MoveWindow(self.edits.ed_h, si(601.0 + ed_ox), si(305.0 + ed_oy), si(58.0), si(19.0), 1);
             MoveWindow(self.edits.live_w, si(512.0 + ed_ox), si(191.0 + ed_oy), si(58.0), si(19.0), 1);
             MoveWindow(self.edits.live_h, si(601.0 + ed_ox), si(191.0 + ed_oy), si(58.0), si(19.0), 1);
         }
+        self.sync_edit_visibility();
     }
 
     fn sync_edit_visibility(&self) {
@@ -352,8 +495,23 @@ impl GuiState {
             .as_ref()
             .map(|e| !e.draft.virtual_displays.is_empty())
             .unwrap_or(false);
+
+        // Hide `save_name` if Compact vertical scroll pushes it past the header or footer clip band
+        let save_in_view = if t == 0 && !in_live {
+            let mut cr: RECT = unsafe { mem::zeroed() };
+            unsafe { GetClientRect(self.hwnd, &mut cr) };
+            let scale = self.dpi as f32 / 96.0;
+            let lw = ((cr.right - cr.left) as f32 / scale).max(MIN_CLIENT_W as f32);
+            let lh = ((cr.bottom - cr.top) as f32 / scale).max(MIN_CLIENT_H as f32);
+            let ws = workspace_layout(lw, lh);
+            let sy = ws.save_edit_rect.y - self.ws_scroll_y;
+            sy >= ws.vp_top + 2.0 && (sy + ws.save_edit_rect.h) <= ws.vp_bot - 2.0
+        } else {
+            false
+        };
+
         unsafe {
-            ShowWindow(self.edits.save_name, if t == 0 && !in_live { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.edits.save_name, if save_in_view { SW_SHOW } else { SW_HIDE });
             ShowWindow(self.edits.live_w, if in_live { SW_SHOW } else { SW_HIDE });
             ShowWindow(self.edits.live_h, if in_live { SW_SHOW } else { SW_HIDE });
             ShowWindow(self.edits.prof_desc, if in_ed { SW_SHOW } else { SW_HIDE });
@@ -543,8 +701,8 @@ pub fn create_main_window(
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            BASE_CLIENT_W,
-            BASE_CLIENT_H,
+            INIT_CLIENT_W,
+            INIT_CLIENT_H,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
@@ -572,10 +730,10 @@ pub fn create_main_window(
     };
     let si = |px: i32| (px * dpi + 48) / 96;
 
-    let win_w = si(BASE_CLIENT_W);
-    let win_h = si(BASE_CLIENT_H);
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let win_w = si(INIT_CLIENT_W).min((scr_w - 40).max(si(MIN_CLIENT_W)));
+    let win_h = si(INIT_CLIENT_H).min((scr_h - 60).max(si(MIN_CLIENT_H)));
     unsafe { MoveWindow(hwnd, ((scr_w - win_w) / 2).max(20), ((scr_h - win_h) / 2).max(20), win_w, win_h, 0) };
 
     let fonts = Fonts {
@@ -660,6 +818,7 @@ pub fn create_main_window(
         hover: None,
         pressed: None,
         focus: FocusZone::None,
+        ws_scroll_y: 0.0,
         tracking_mouse: false,
         hit_rects: Vec::with_capacity(56),
     });
@@ -869,8 +1028,8 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_GETMINMAXINFO => {
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
             let si = |px: i32| (px * state.dpi + 48) / 96;
-            mmi.ptMinTrackSize.x = si(BASE_CLIENT_W);
-            mmi.ptMinTrackSize.y = si(BASE_CLIENT_H);
+            mmi.ptMinTrackSize.x = si(MIN_CLIENT_W);
+            mmi.ptMinTrackSize.y = si(MIN_CLIENT_H);
             let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             if !hmon.is_null() {
                 let mut mi: MONITORINFO = unsafe { mem::zeroed() };
@@ -918,7 +1077,8 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if bottom { return HTBOTTOM as LRESULT; }
             }
 
-            let header_h = 58.0 * scale;
+            let lh = (ch as f32 / scale).max(MIN_CLIENT_H as f32);
+            let header_h = chrome_metrics(lh).header_h * scale;
             if pt.y >= 0 && (pt.y as f32) < header_h && hit_test(state, pt.x as f32, pt.y as f32).is_none() {
                 return HTCAPTION as LRESULT;
             }
@@ -939,7 +1099,36 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_MOUSEWHEEL => {
             if state.tabs.selected == 0 && state.live_editor.is_none() {
                 let delta = ((wparam >> 16) as i16) as i32;
-                state.profiles.scroll_by(if delta < 0 { 1 } else { -1 });
+                let mut cr: RECT = unsafe { mem::zeroed() };
+                unsafe { GetClientRect(hwnd, &mut cr) };
+                let scale = state.dpi as f32 / 96.0;
+                let lw = ((cr.right - cr.left) as f32 / scale).max(MIN_CLIENT_W as f32);
+                let lh = ((cr.bottom - cr.top) as f32 / scale).max(MIN_CLIENT_H as f32);
+                let ws = workspace_layout(lw, lh);
+
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe { ScreenToClient(hwnd, &mut pt) };
+                let mx = pt.x as f32 / scale;
+                let my = pt.y as f32 / scale;
+
+                let prof_vis = Rect::new(
+                    ws.profiles_rect.x,
+                    ws.profiles_rect.y - state.ws_scroll_y,
+                    ws.profiles_rect.w,
+                    ws.profiles_rect.h,
+                );
+                if prof_vis.contains(mx, my) && state.profiles.is_scrollable() {
+                    state.profiles.scroll_by(if delta < 0 { 1 } else { -1 });
+                } else if ws.max_main_scroll > 0.0 {
+                    let step = if delta < 0 { 36.0 } else { -36.0 };
+                    state.ws_scroll_y = (state.ws_scroll_y + step).clamp(0.0, ws.max_main_scroll);
+                    state.layout_edits();
+                } else if state.profiles.is_scrollable() {
+                    state.profiles.scroll_by(if delta < 0 { 1 } else { -1 });
+                }
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
             0
@@ -1528,8 +1717,9 @@ fn paint_gui(state: &mut GuiState) {
     state.hit_rects.clear();
     let theme = &LIGHT;
     let scale = state.dpi as f32 / 96.0;
-    let lw = (cw as f32 / scale).max(BASE_CLIENT_W as f32);
-    let lh = (ch as f32 / scale).max(BASE_CLIENT_H as f32);
+    let lw = (cw as f32 / scale).max(MIN_CLIENT_W as f32);
+    let lh = (ch as f32 / scale).max(MIN_CLIENT_H as f32);
+    let chrome = chrome_metrics(lh);
     let s = |v: f32| v * scale;
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
     let zoomed = unsafe { IsZoomed(state.hwnd) != 0 };
@@ -1537,14 +1727,16 @@ fn paint_gui(state: &mut GuiState) {
     // Warm alabaster page background
     c.fill_rect(Rect::new(0.0, 0.0, cw as f32, ch as f32), theme.page);
 
-    // ======================== INTEGRATED BORDERLESS TITLEBAR (y: 0..58)
-    c.fill_rect(Rect::new(0.0, 0.0, cw as f32, s(58.0)), theme.surface);
-    c.draw_line(0.0, s(58.0), cw as f32, s(58.0), 1.0, theme.line);
+    // ======================== INTEGRATED BORDERLESS TITLEBAR (height: 50 or 58)
+    let hh = chrome.header_h;
+    c.fill_rect(Rect::new(0.0, 0.0, cw as f32, s(hh)), theme.surface);
+    c.draw_line(0.0, s(hh), cw as f32, s(hh), 1.0, theme.line);
 
-    let brand_ic = r(18.0, 14.0, 30.0, 30.0);
+    let brand_y = (hh - 30.0) * 0.5;
+    let brand_ic = r(18.0, brand_y, 30.0, 30.0);
     c.fill_rounded(brand_ic, s(8.0), theme.accent);
     draw_icon(&c, Icon::Monitor, brand_ic.x + brand_ic.w * 0.5, brand_ic.y + brand_ic.h * 0.5, s(17.0), 1.8 * scale, Argb::rgb(255, 255, 255));
-    c.draw_text("虚拟显示器控制台", r(56.0, 9.0, 152.0, 22.0), state.fonts.brand, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("虚拟显示器控制台", r(56.0, brand_y - 4.0, 152.0, 20.0), state.fonts.brand, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     let drv_ok = state.status.driver_version.is_some();
     let drv_txt = match &state.status.driver_version {
@@ -1552,12 +1744,13 @@ fn paint_gui(state: &mut GuiState) {
         None => "驱动未就绪".into(),
     };
     let drv_col = if drv_ok { theme.mint } else { theme.danger };
-    c.fill_circle(s(61.0), s(40.0), s(3.5), drv_col);
-    c.draw_text(&drv_txt, r(70.0, 31.0, 156.0, 18.0), state.fonts.small, drv_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.fill_circle(s(61.0), s(brand_y + 24.0), s(3.5), drv_col);
+    c.draw_text(&drv_txt, r(70.0, brand_y + 15.0, 156.0, 18.0), state.fonts.small, drv_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Center: 3-tab navigation (centered across current window width)
+    let tab_h = if chrome.short { 34.0 } else { 36.0 };
     let tab_x = ((lw - 360.0) * 0.5).max(230.0);
-    let tab_r = r(tab_x, 11.0, 360.0, 36.0);
+    let tab_r = r(tab_x, (hh - tab_h) * 0.5, 360.0, tab_h);
     let hover_tab = match state.hover {
         Some(HitId::Tab(i)) => Some(i),
         _ => None,
@@ -1569,20 +1762,21 @@ fn paint_gui(state: &mut GuiState) {
     }
 
     // Right: Native-feel Minimize (—), Maximize/Restore (□/❐), Close-to-tray (×)
-    let min_r = r(lw - 110.0, 14.0, 30.0, 30.0);
+    let ctl_y = (hh - 30.0) * 0.5;
+    let min_r = r(lw - 110.0, ctl_y, 30.0, 30.0);
     draw_button(&c, min_r, "", Some(Icon::Minus), BtnStyle::Ghost, state.hover == Some(HitId::WinMinimize), state.pressed == Some(HitId::WinMinimize), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::WinMinimize, min_r));
 
-    let max_r = r(lw - 76.0, 14.0, 30.0, 30.0);
+    let max_r = r(lw - 76.0, ctl_y, 30.0, 30.0);
     draw_button(&c, max_r, "", Some(if zoomed { Icon::Restore } else { Icon::Maximize }), BtnStyle::Ghost, state.hover == Some(HitId::WinMaximize), state.pressed == Some(HitId::WinMaximize), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::WinMaximize, max_r));
 
-    let cls_r = r(lw - 42.0, 14.0, 30.0, 30.0);
+    let cls_r = r(lw - 42.0, ctl_y, 30.0, 30.0);
     let cls_hov = state.hover == Some(HitId::WinClose);
     draw_button(&c, cls_r, "", Some(Icon::Cross), if cls_hov { BtnStyle::Danger } else { BtnStyle::Ghost }, cls_hov, state.pressed == Some(HitId::WinClose), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::WinClose, cls_r));
 
-    // ======================== MAIN TAB CONTENT (y: 72..(lh - 58))
+    // ======================== MAIN TAB CONTENT
     match state.tabs.selected {
         0 => {
             if state.live_editor.is_some() {
@@ -1595,9 +1789,10 @@ fn paint_gui(state: &mut GuiState) {
         _ => paint_tab_service(state, &c, lw, lh, theme),
     }
 
-    // ======================== BOTTOM STATUS FOOTER (y: (lh - 46)..lh)
-    let foot_y = lh - 46.0;
-    c.fill_rect(Rect::new(0.0, s(foot_y), cw as f32, s(46.0)), theme.surface);
+    // ======================== BOTTOM STATUS FOOTER (height: 40 or 46)
+    let fh = chrome.footer_h;
+    let foot_y = lh - fh;
+    c.fill_rect(Rect::new(0.0, s(foot_y), cw as f32, s(fh)), theme.surface);
     c.draw_line(0.0, s(foot_y), cw as f32, s(foot_y), 1.0, theme.line);
 
     let notice_col = match state.notice_kind {
@@ -1610,18 +1805,20 @@ fn paint_gui(state: &mut GuiState) {
         NoticeKind::Error => theme.danger,
         NoticeKind::Neutral => theme.ink_3,
     };
-    c.fill_circle(s(24.0), s(foot_y + 23.0), s(3.5), dot_col);
-    c.draw_text(&state.notice_text, r(34.0, foot_y + 9.0, (lw - 350.0).max(200.0), 28.0), state.fonts.small, notice_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    c.fill_circle(s(24.0), s(foot_y + fh * 0.5), s(3.5), dot_col);
+    c.draw_text(&state.notice_text, r(34.0, foot_y + (fh - 26.0) * 0.5, (lw - 350.0).max(200.0), 26.0), state.fonts.small, notice_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    let log_r = r(lw - 304.0, foot_y + 8.0, 88.0, 30.0);
+    let fbtn_h = if chrome.short { 28.0 } else { 30.0 };
+    let fbtn_y = foot_y + (fh - fbtn_h) * 0.5;
+    let log_r = r(lw - 304.0, fbtn_y, 88.0, fbtn_h);
     draw_button(&c, log_r, "运行日志", Some(Icon::Log), BtnStyle::Ghost, state.hover == Some(HitId::OpenLog), state.pressed == Some(HitId::OpenLog), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::OpenLog, log_r));
 
-    let hide_r = r(lw - 210.0, foot_y + 8.0, 98.0, 30.0);
+    let hide_r = r(lw - 210.0, fbtn_y, 98.0, fbtn_h);
     draw_button(&c, hide_r, "最小化托盘", Some(Icon::Minimize), BtnStyle::Secondary, state.hover == Some(HitId::HideTray), state.pressed == Some(HitId::HideTray), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::HideTray, hide_r));
 
-    let quit_r = r(lw - 106.0, foot_y + 8.0, 86.0, 30.0);
+    let quit_r = r(lw - 106.0, fbtn_y, 86.0, fbtn_h);
     draw_button(&c, quit_r, "彻底退出", Some(Icon::Power), BtnStyle::Danger, state.hover == Some(HitId::QuitApp), state.pressed == Some(HitId::QuitApp), false, false, state.fonts.small, scale, theme);
     state.hit_rects.push((HitId::QuitApp, quit_r));
 
@@ -1639,15 +1836,25 @@ fn paint_gui(state: &mut GuiState) {
 fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: &Theme) {
     let scale = state.dpi as f32 / 96.0;
     let s = |v: f32| v * scale;
-    let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y), s(w), s(h));
+    let ws = workspace_layout(lw, lh);
+    state.ws_scroll_y = state.ws_scroll_y.clamp(0.0, ws.max_main_scroll);
+    let sy = state.ws_scroll_y;
+    let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(s(x), s(y - sy), s(w), s(h));
+    let pad = ws.chrome.card_pad;
 
-    let (cx, cy, cw, ch) = content_rail(lw, lh, 1360.0, 790.0);
-    let bottom_row_h = 276.0;
-    let bottom_row_y = cy + ch - bottom_row_h;
-    let hero_h = (bottom_row_y - 14.0 - cy).max(220.0);
+    // Clip Tab 0 content strictly inside [vp_top, vp_bot] so Compact vertical scroll never bleeds into header/footer
+    let vp_clip = Rect::new(0.0, s(ws.vp_top), s(lw), s(ws.vp_bot - ws.vp_top));
+    c.set_clip(vp_clip);
+
+    let push_hit = |hits: &mut Vec<(HitId, Rect)>, id: HitId, rect: Rect| {
+        if rect.bottom() > vp_clip.y && rect.y < vp_clip.bottom() {
+            hits.push((id, rect));
+        }
+    };
 
     // ===== VISUAL CENTER: Proportional Live Multi-Monitor Topology Card
-    let hero_card = r(cx, cy, cw, hero_h);
+    let hero = ws.hero_rect;
+    let hero_card = r(hero.x, hero.y, hero.w, hero.h);
     c.draw_card_shadow(hero_card, s(14.0), theme.shadow);
     c.fill_rounded(hero_card, s(14.0), theme.surface);
     c.stroke_rounded(hero_card, s(14.0), 1.0, theme.line);
@@ -1658,7 +1865,8 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
         .as_deref()
         .map(chinese_profile_title)
         .unwrap_or_else(|| "自定义布局".into());
-    c.draw_text("当前屏幕布局", r(cx + 18.0, cy + 12.0, 120.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let head_y = hero.y + (if ws.chrome.short { 10.0 } else { 12.0 });
+    c.draw_text("当前屏幕布局", r(hero.x + pad, head_y, 118.0, 24.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     let has_virt_active = state.displays.iter().any(|d| d.is_parsec);
     let summary = if has_virt_active {
@@ -1674,20 +1882,22 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
             state.status.max_displays
         )
     };
-    c.draw_text(&summary, r(cx + 130.0, cy + 13.0, (cw - 330.0).max(240.0), 22.0), state.fonts.small, if has_virt_active { theme.accent } else { theme.ink_2 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let summary_w = (hero.w - pad * 2.0 - 306.0).max(160.0);
+    c.draw_text(&summary, r(hero.x + pad + 114.0, head_y + 1.0, summary_w, 22.0), state.fonts.small, if has_virt_active { theme.accent } else { theme.ink_2 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    c.fill_circle(s(cx + cw - 184.0), s(cy + 24.0), s(4.5), theme.phys_border);
-    c.draw_text("物理显示器", r(cx + cw - 174.0, cy + 14.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    c.fill_circle(s(cx + cw - 94.0), s(cy + 24.0), s(4.5), theme.virt_border);
-    c.draw_text("虚拟显示器", r(cx + cw - 84.0, cy + 14.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.fill_circle(s(hero.x + hero.w - pad - 166.0), s(head_y + 12.0 - sy), s(4.5), theme.phys_border);
+    c.draw_text("物理显示器", r(hero.x + hero.w - pad - 156.0, head_y + 2.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.fill_circle(s(hero.x + hero.w - pad - 76.0), s(head_y + 12.0 - sy), s(4.5), theme.virt_border);
+    c.draw_text("虚拟显示器", r(hero.x + hero.w - pad - 66.0, head_y + 2.0, 72.0, 20.0), state.fonts.small, theme.ink_2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+    let canvas_top = if ws.chrome.short { 40.0 } else { 44.0 };
     let hover_disp = match state.hover {
         Some(HitId::CanvasDisplay(i)) => Some(i),
         _ => None,
     };
     let canvas_hits = draw_topology_canvas(
         c,
-        r(cx + 18.0, cy + 44.0, cw - 36.0, hero_h - 60.0),
+        r(hero.x + pad, hero.y + canvas_top, hero.w - pad * 2.0, (hero.h - canvas_top - pad).max(120.0)),
         &state.displays,
         hover_disp,
         &state.fonts,
@@ -1695,31 +1905,39 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
         theme,
     );
     for (idx, rect) in canvas_hits {
-        state.hit_rects.push((HitId::CanvasDisplay(idx), rect));
+        push_hit(&mut state.hit_rects, HitId::CanvasDisplay(idx), rect);
     }
 
-    // ===== SECONDARY ZONE: Left Fluid Profile List + Right Action Column (266px)
-    let right_w = 266.0;
-    let right_x = cx + cw - right_w;
-    let left_w = cw - right_w - 14.0;
+    // ===== PROFILES CARD (adapts to Compact bottom-left OR TwoColumn right-top with internal scroll)
+    let prof = ws.profiles_rect;
+    let prof_card = r(prof.x, prof.y, prof.w, prof.h);
+    c.draw_card_shadow(prof_card, s(14.0), theme.shadow);
+    c.fill_rounded(prof_card, s(14.0), theme.surface);
+    c.stroke_rounded(prof_card, s(14.0), 1.0, theme.line);
 
-    let left_card = r(cx, bottom_row_y, left_w, bottom_row_h);
-    c.draw_card_shadow(left_card, s(14.0), theme.shadow);
-    c.fill_rounded(left_card, s(14.0), theme.surface);
-    c.stroke_rounded(left_card, s(14.0), 1.0, theme.line);
+    let p_head_y = prof.y + (if ws.chrome.short { 10.0 } else { 12.0 });
+    c.draw_text("场景预设", r(prof.x + pad, p_head_y, 92.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    c.draw_text("场景预设", r(cx + 16.0, bottom_row_y + 12.0, 100.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let list_top_off = if ws.chrome.short { 38.0 } else { 42.0 };
+    let deck_logical_h = (prof.h - list_top_off - pad).max(52.0);
+    let item_h_log = if ws.chrome.short { 48.0 } else { 50.0 };
+    let item_gap_log = 6.0;
+    let vis_slots = (((deck_logical_h + item_gap_log) / (item_h_log + item_gap_log)).floor() as usize).max(1);
+    state.profiles.set_visible_count(vis_slots);
+
     let total_p = state.profiles.items.len();
-    let hint_txt = if total_p > VISIBLE_PROFILES {
-        format!("共 {total_p} 项 · 滚轮滚动 · 双击或按 Enter 切换")
+    let hint_txt = if state.profiles.is_scrollable() {
+        format!("共 {total_p} 项 · 滚轮滚动 · 再次点击切换")
+    } else if ws.mode == WorkspaceMode::TwoColumn {
+        "单击选中，再次点击切换".into()
     } else {
         "单击选中，再次点击或按 Enter 立即切换".into()
     };
-    c.draw_text(&hint_txt, r(cx + 130.0, bottom_row_y + 13.0, (left_w - 146.0).max(200.0), 20.0), state.fonts.small, theme.ink_3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text(&hint_txt, r(prof.x + pad + 88.0, p_head_y + 1.0, (prof.w - pad * 2.0 - 88.0).max(120.0), 20.0), state.fonts.small, theme.ink_3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    let deck_area = r(cx + 16.0, bottom_row_y + 42.0, left_w - 32.0, 218.0);
-    let gap = s(6.0);
-    let card_h = s(49.5);
+    let deck_area = r(prof.x + pad, prof.y + list_top_off, prof.w - pad * 2.0, deck_logical_h);
+    let gap = s(item_gap_log);
+    let card_h = s(item_h_log);
     let hover_card = match state.hover {
         Some(HitId::ProfileCard(i)) => Some(i),
         _ => None,
@@ -1736,65 +1954,101 @@ fn paint_tab_workspace(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme
         scale,
         theme,
     );
-    let has_scroll = state.profiles.items.len() > VISIBLE_PROFILES;
+    let has_scroll = state.profiles.is_scrollable();
     for (vis_row, i) in state.profiles.visible_range().enumerate() {
-        state.hit_rects.push((HitId::ProfileCard(i), state.profiles.card_rect(deck_area, vis_row, card_h, gap, has_scroll, scale)));
+        push_hit(
+            &mut state.hit_rects,
+            HitId::ProfileCard(i),
+            state.profiles.card_rect(deck_area, vis_row, card_h, gap, has_scroll, scale),
+        );
     }
 
-    // Right Action Panel (anchored cleanly on right)
-    let rx = right_x + 16.0;
-    let right_card = r(right_x, bottom_row_y, right_w, bottom_row_h);
-    c.draw_card_shadow(right_card, s(14.0), theme.shadow);
-    c.fill_rounded(right_card, s(14.0), theme.surface);
-    c.stroke_rounded(right_card, s(14.0), 1.0, theme.line);
+    // ===== QUICK ACTIONS CARD (fluid width inside 280px..520px, pinned to bottom in 2-column modes)
+    let act = ws.actions_rect;
+    let rx = act.x + pad;
+    let inner_w = (act.w - pad * 2.0).max(180.0);
+    let act_card = r(act.x, act.y, act.w, act.h);
+    c.draw_card_shadow(act_card, s(14.0), theme.shadow);
+    c.fill_rounded(act_card, s(14.0), theme.surface);
+    c.stroke_rounded(act_card, s(14.0), 1.0, theme.line);
 
-    c.draw_text("快捷操作", r(rx, bottom_row_y + 12.0, 120.0, 22.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let short = ws.chrome.short;
+    let y_title = if short { 10.0 } else { 12.0 };
+    let (y_apply, h_apply) = if short { (34.0, 34.0) } else { (40.0, 36.0) };
+    let (y_add, h_add) = if short { (74.0, 28.0) } else { (84.0, 30.0) };
+    let (y_desk, h_desk) = if short { (108.0, 28.0) } else { (120.0, 30.0) };
+    let y_div = if short { 143.0 } else { 158.0 };
+    let y_lbl = if short { 146.0 } else { 162.0 };
+    let (y_save, h_save) = if short { (162.0, 28.0) } else { (178.0, 30.0) };
+    let (y_row5, h_row5) = if short { (196.0, 26.0) } else { (216.0, 28.0) };
+    let y_hint = if short { 226.0 } else { 248.0 };
 
-    let apply_r = r(rx, bottom_row_y + 42.0, 234.0, 36.0);
+    c.draw_text("快捷操作", r(rx, act.y + y_title, 120.0, 20.0), state.fonts.section, theme.ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    let apply_r = r(rx, act.y + y_apply, inner_w, h_apply);
     draw_button(c, apply_r, "应用选中场景", Some(Icon::Check), BtnStyle::Primary, state.hover == Some(HitId::ApplyProfile), state.pressed == Some(HitId::ApplyProfile), state.profiles.items.is_empty(), state.focus == FocusZone::PrimaryAction, state.fonts.body_bold, scale, theme);
-    state.hit_rects.push((HitId::ApplyProfile, apply_r));
+    push_hit(&mut state.hit_rects, HitId::ApplyProfile, apply_r);
 
-    let add_r = r(rx, bottom_row_y + 86.0, 113.0, 30.0);
+    let half_w = (inner_w - 8.0) * 0.5;
+    let add_r = r(rx, act.y + y_add, half_w, h_add);
     let can_add = state.status.virtual_count < state.status.max_displays;
     draw_button(c, add_r, "添加虚拟屏", Some(Icon::Plus), BtnStyle::Secondary, state.hover == Some(HitId::AddVirtual), state.pressed == Some(HitId::AddVirtual), !can_add, false, state.fonts.small, scale, theme);
     if can_add {
-        state.hit_rects.push((HitId::AddVirtual, add_r));
+        push_hit(&mut state.hit_rects, HitId::AddVirtual, add_r);
     }
 
-    let rem_r = r(rx + 121.0, bottom_row_y + 86.0, 113.0, 30.0);
+    let rem_r = r(rx + half_w + 8.0, act.y + y_add, half_w, h_add);
     let can_rem = state.status.virtual_count > 0;
     draw_button(c, rem_r, "移除虚拟屏", Some(Icon::Minus), BtnStyle::Secondary, state.hover == Some(HitId::RemoveVirtual), state.pressed == Some(HitId::RemoveVirtual), !can_rem, false, state.fonts.small, scale, theme);
     if can_rem {
-        state.hit_rects.push((HitId::RemoveVirtual, rem_r));
+        push_hit(&mut state.hit_rects, HitId::RemoveVirtual, rem_r);
     }
 
-    let desk_r = r(rx, bottom_row_y + 122.0, 234.0, 30.0);
+    let desk_r = r(rx, act.y + y_desk, inner_w, h_desk);
     draw_button(c, desk_r, "恢复纯物理桌面（防黑屏）", Some(Icon::Shield), BtnStyle::Secondary, state.hover == Some(HitId::RestoreDesktop), state.pressed == Some(HitId::RestoreDesktop), false, false, state.fonts.small, scale, theme);
-    state.hit_rects.push((HitId::RestoreDesktop, desk_r));
+    push_hit(&mut state.hit_rects, HitId::RestoreDesktop, desk_r);
 
-    c.draw_line(s(rx), s(bottom_row_y + 161.0), s(rx + 234.0), s(bottom_row_y + 161.0), 1.0, theme.line);
-    c.draw_text("另存当前布局：", r(rx, bottom_row_y + 164.0, 140.0, 14.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    c.draw_line(s(rx), s(act.y + y_div - sy), s(rx + inner_w), s(act.y + y_div - sy), 1.0, theme.line);
+    c.draw_text("另存当前布局：", r(rx, act.y + y_lbl, 140.0, 14.0), state.fonts.small, theme.ink_3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    let edt_frame = r(rx, bottom_row_y + 180.0, 156.0, 30.0);
+    let save_btn_w = 72.0;
+    let edt_frame_w = (inner_w - save_btn_w - 6.0).max(80.0);
+    let edt_frame = r(rx, act.y + y_save, edt_frame_w, h_save);
     c.fill_rounded(edt_frame, s(8.0), theme.surface_2);
     c.stroke_rounded(edt_frame, s(8.0), 1.0, theme.line_2);
-    let save_r = r(rx + 162.0, bottom_row_y + 180.0, 72.0, 30.0);
+    let save_r = r(rx + edt_frame_w + 6.0, act.y + y_save, save_btn_w, h_save);
     draw_button(c, save_r, "保存", Some(Icon::Save), BtnStyle::Secondary, state.hover == Some(HitId::SaveProfile), state.pressed == Some(HitId::SaveProfile), false, false, state.fonts.small, scale, theme);
-    state.hit_rects.push((HitId::SaveProfile, save_r));
+    push_hit(&mut state.hit_rects, HitId::SaveProfile, save_r);
 
-    let edit_r = r(rx, bottom_row_y + 220.0, 92.0, 28.0);
+    let edit_w = (inner_w * 0.40).max(86.0);
+    let rem_btn_w = ((inner_w - edit_w - 12.0) * 0.5).max(58.0);
+    let edit_r = r(rx, act.y + y_row5, edit_w, h_row5);
     draw_button(c, edit_r, "编辑参数", Some(Icon::Edit), BtnStyle::Secondary, state.hover == Some(HitId::EditProfile), state.pressed == Some(HitId::EditProfile), state.profiles.items.is_empty(), false, state.fonts.small, scale, theme);
-    state.hit_rects.push((HitId::EditProfile, edit_r));
+    push_hit(&mut state.hit_rects, HitId::EditProfile, edit_r);
 
-    let del_r = r(rx + 98.0, bottom_row_y + 220.0, 65.0, 28.0);
+    let del_r = r(rx + edit_w + 6.0, act.y + y_row5, rem_btn_w, h_row5);
     draw_button(c, del_r, "删除", Some(Icon::Trash), BtnStyle::Danger, state.hover == Some(HitId::DeleteProfile), state.pressed == Some(HitId::DeleteProfile), state.profiles.items.is_empty(), false, state.fonts.small, scale, theme);
-    state.hit_rects.push((HitId::DeleteProfile, del_r));
+    push_hit(&mut state.hit_rects, HitId::DeleteProfile, del_r);
 
-    let rel_r = r(rx + 169.0, bottom_row_y + 220.0, 65.0, 28.0);
+    let rel_r = r(rx + edit_w + rem_btn_w + 12.0, act.y + y_row5, inner_w - edit_w - rem_btn_w - 12.0, h_row5);
     draw_button(c, rel_r, "重载", Some(Icon::Refresh), BtnStyle::Secondary, state.hover == Some(HitId::ReloadConfig), state.pressed == Some(HitId::ReloadConfig), false, false, state.fonts.small, scale, theme);
-    state.hit_rects.push((HitId::ReloadConfig, rel_r));
+    push_hit(&mut state.hit_rects, HitId::ReloadConfig, rel_r);
 
-    c.draw_text("顶部「预设参数编辑」可自定义全部预设参数", r(right_x + 8.0, bottom_row_y + 252.0, 250.0, 18.0), state.fonts.small, theme.ink_3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    c.draw_text("顶部「预设参数编辑」可自定义全部预设参数", r(rx, act.y + y_hint, inner_w, 16.0), state.fonts.small, theme.ink_3, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    c.reset_clip();
+
+    // Subtle viewport scrollbar indicator when Compact mode overflows vertically
+    if ws.max_main_scroll > 0.0 {
+        let vp_h = ws.vp_bot - ws.vp_top;
+        let track_h = (vp_h - 16.0).max(40.0);
+        let track = Rect::new(s(lw - 7.0), s(ws.vp_top + 8.0), s(4.0), s(track_h));
+        c.fill_rounded(track, s(2.0), theme.surface_3);
+        let total_h = vp_h + ws.max_main_scroll;
+        let thumb_h = (track.h * (vp_h / total_h)).max(s(28.0));
+        let thumb_y = track.y + (track.h - thumb_h) * (state.ws_scroll_y / ws.max_main_scroll);
+        c.fill_rounded(Rect::new(track.x, thumb_y, track.w, thumb_h), s(2.0), theme.ink_3);
+    }
 }
 
 // ---------------------------------------------------------------- Live Virtual Display Tuner (Tab 0 Overlay)
@@ -2213,7 +2467,13 @@ fn draw_topology_canvas(
     let ah = (area.h - pad * 2.0).max(1.0);
     let sw = (max_x - min_x).max(1) as f32;
     let sh = (max_y - min_y).max(1) as f32;
-    let scale = (aw / sw).min(ah / sh);
+
+    // Cap single-display card dimensions on large 2K/4K/ultrawide canvases so a lone monitor
+    // is never stretched awkwardly huge while multi-monitor layouts still fill available space.
+    let max_disp_w = boxes.iter().map(|b| (b.4 - b.2).max(1)).max().unwrap_or(1920) as f32;
+    let max_disp_h = boxes.iter().map(|b| (b.5 - b.3).max(1)).max().unwrap_or(1080) as f32;
+    let max_card_scale = (s(660.0) / max_disp_w).min(s(380.0) / max_disp_h);
+    let scale = (aw / sw).min(ah / sh).min(max_card_scale);
 
     let ox = area.x + pad + (aw - sw * scale) * 0.5;
     let oy = area.y + pad + (ah - sh * scale) * 0.5;
@@ -2398,4 +2658,63 @@ fn paint_tab_service(state: &mut GuiState, c: &Canvas, lw: f32, lh: f32, theme: 
         theme.ink_2,
         DT_LEFT | DT_WORDBREAK,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_compact_min_960x640() {
+        let ws = workspace_layout(960.0, 640.0);
+        assert_eq!(ws.mode, WorkspaceMode::Compact);
+        assert!(ws.chrome.short);
+        assert_eq!(ws.chrome.header_h, 50.0);
+        assert_eq!(ws.chrome.footer_h, 40.0);
+        assert!(ws.hero_rect.h >= 280.0 && ws.hero_rect.h <= 340.0);
+        // Profiles and Actions sit side-by-side at 960px
+        assert_eq!(ws.profiles_rect.y, ws.actions_rect.y);
+        assert!(ws.actions_rect.right() <= 960.0 - 15.0);
+        assert!(ws.max_main_scroll >= 0.0);
+    }
+
+    #[test]
+    fn responsive_short_widescreen_1280x720() {
+        let ws = workspace_layout(1280.0, 720.0);
+        assert_eq!(ws.mode, WorkspaceMode::TwoColumn);
+        assert!(ws.chrome.short);
+        assert_eq!(ws.max_main_scroll, 0.0);
+        assert!(ws.actions_rect.w >= 380.0 && ws.actions_rect.w <= 420.0);
+        // Actions pinned to bottom of viewport inside outer padding
+        assert!((ws.actions_rect.bottom() - (ws.vp_bot - ws.chrome.outer_pad)).abs() < 1.0);
+        // Hero fills full available height
+        assert!((ws.hero_rect.bottom() - ws.actions_rect.bottom()).abs() < 1.0);
+    }
+
+    #[test]
+    fn responsive_standard_1080p_125dpi() {
+        // 1920x1080 @ 125% DPI maximized -> ~1536x832 logical
+        let ws = workspace_layout(1536.0, 832.0);
+        assert_eq!(ws.mode, WorkspaceMode::TwoColumn);
+        assert!(!ws.chrome.short);
+        assert_eq!(ws.max_main_scroll, 0.0);
+        assert!(ws.actions_rect.w >= 380.0 && ws.actions_rect.w <= 420.0);
+        assert!(ws.profiles_rect.h > 350.0);
+    }
+
+    #[test]
+    fn responsive_2k_125dpi_and_ultrawide_3440() {
+        // 2560x1440 @ 125% DPI maximized -> ~2048x1112 logical
+        let ws2k = workspace_layout(2048.0, 1112.0);
+        assert_eq!(ws2k.mode, WorkspaceMode::WideTwoColumn);
+        assert_eq!(ws2k.max_main_scroll, 0.0);
+        assert!(ws2k.actions_rect.w >= 460.0 && ws2k.actions_rect.w <= 520.0);
+
+        // 3440x1440 ultrawide @ 100% DPI -> outer container capped at 2400px centered
+        let wsuw = workspace_layout(3440.0, 1400.0);
+        assert_eq!(wsuw.mode, WorkspaceMode::WideTwoColumn);
+        let total_w = wsuw.actions_rect.right() - wsuw.hero_rect.x;
+        assert!((total_w - 2400.0).abs() < 1.0);
+        assert!((wsuw.hero_rect.x - (3440.0 - 2400.0) * 0.5).abs() < 1.0);
+    }
 }
