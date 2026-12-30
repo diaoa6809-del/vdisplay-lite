@@ -1,0 +1,868 @@
+//! vdisplay-lite — lightweight Windows virtual display & multi-monitor profile manager.
+
+#[macro_use]
+mod log;
+mod daemon;
+mod driver;
+mod profile;
+mod topology;
+mod win;
+
+use std::ffi::c_void;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{mem, ptr};
+
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Console::{
+    FlushConsoleInputBuffer, GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW,
+    STD_INPUT_HANDLE, SetConsoleCtrlHandler,
+};
+use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
+
+use daemon::heartbeat::Heartbeat;
+use daemon::session::Session;
+use driver::parsec_vdd::{self, ParsecVdd};
+use driver::{DeviceStatus, DisplayDriver, DriverError};
+use profile::ProfileConfig;
+use topology::TopologySnapshot;
+use win::{OwnedHandle, last_error, new_event, wide};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CONTROLLER_MUTEX: &str = "Global\\vdisplay-lite-controller";
+
+mod exit {
+    pub const USAGE: u8 = 1;
+    pub const DRIVER_UNAVAILABLE: u8 = 2;
+    pub const BUSY: u8 = 3;
+    pub const RUNTIME: u8 = 4;
+    pub const REVERTED: u8 = 5;
+}
+
+const HELP: &str = "\
+vdisplay-lite — Parsec VDD virtual display & profile controller
+
+USAGE:
+    vdisplay-lite <COMMAND> [OPTIONS]
+
+COMMANDS:
+    status                         Driver installation / health / version
+    list [-a|--all]                List displays (active by default; -a includes inactive)
+    hold [-n N] [--ping-ms MS] [--seconds S]
+                                   Plug N virtual displays (default 1) and keep them alive
+    profile list                   List configured profiles (auto-creates profiles.json)
+    profile show <NAME>            Print a profile definition as JSON
+    profile save <NAME> [--desc D] Save current display layout into profiles.json
+    profile delete <NAME>          Delete a profile from profiles.json
+    profile init [--force]         Create (or reset with --force) default presets
+    profile apply <NAME> [--confirm [SECS]] [--seconds S] [--ping-ms MS] [--no-restore]
+                                   Apply a profile with anti-blackout protection;
+                                   holds heartbeat when virtual displays > 0
+    help                           Show this help
+
+GLOBAL OPTIONS:
+    --config <PATH>                Override profiles.json path (default %APPDATA%\\vdisplay-lite\\profiles.json)
+    -v, --verbose                  Debug logging
+    -V, --version                  Print version
+
+EXIT CODES: 0 ok, 1 usage, 2 driver unavailable, 3 busy, 4 runtime error, 5 confirmation reverted";
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path: Option<PathBuf> = None;
+
+    // Extract global flags anywhere on the command line.
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-v" | "--verbose" => {
+                log::set_level(log::Level::Debug);
+                args.remove(i);
+            }
+            "--config" => {
+                if i + 1 >= args.len() {
+                    return ExitCode::from(usage_error("--config requires a file path"));
+                }
+                config_path = Some(PathBuf::from(args[i + 1].clone()));
+                args.drain(i..=i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+
+    let cfg_path = config_path.unwrap_or_else(profile::default_config_path);
+    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    let code = match cmd {
+        "status" => cmd_status(&cfg_path),
+        "list" => cmd_list(rest),
+        "hold" => match parse_hold(rest) {
+            Ok(opts) => cmd_hold(opts),
+            Err(e) => usage_error(&e),
+        },
+        "profile" => cmd_profile(rest, &cfg_path),
+        "-V" | "--version" | "version" => {
+            println!("vdisplay-lite {VERSION}");
+            0
+        }
+        "help" | "-h" | "--help" => {
+            println!("{HELP}");
+            0
+        }
+        other => usage_error(&format!("unknown command '{other}'")),
+    };
+    ExitCode::from(code)
+}
+
+fn usage_error(msg: &str) -> u8 {
+    eprintln!("error: {msg}\n\nRun 'vdisplay-lite help' for usage.");
+    exit::USAGE
+}
+
+// ---------------------------------------------------------------- status / list
+
+fn cmd_status(cfg_path: &PathBuf) -> u8 {
+    println!("vdisplay-lite {VERSION}");
+    let adapter = parsec_vdd::query_adapter();
+    let name = if adapter.description.is_empty() { parsec_vdd::VDD_ADAPTER_NAME } else { &adapter.description };
+    println!("Adapter      : {name}");
+    if !adapter.hardware_ids.is_empty() {
+        println!("Hardware ID  : {}", adapter.hardware_ids.join(", "));
+    }
+    println!("Device status: {}", adapter.status);
+    println!("Interface    : {}", adapter.interface_path.as_deref().unwrap_or("(not found)"));
+
+    let mut code = 0;
+    if adapter.status != DeviceStatus::Ok || adapter.interface_path.is_none() {
+        print_driver_hint(&adapter.status);
+        code = exit::DRIVER_UNAVAILABLE;
+    } else {
+        let mut drv = ParsecVdd::new();
+        match drv.open().and_then(|_| drv.version()) {
+            Ok(v) => {
+                println!("Handle       : opened OK");
+                println!("Driver ver.  : {v}");
+            }
+            Err(e) => {
+                println!("Handle       : FAILED - {e}");
+                code = exit::DRIVER_UNAVAILABLE;
+            }
+        }
+    }
+    match topology::active_displays() {
+        Ok(d) => {
+            let virt = d.iter().filter(|d| d.is_parsec).count();
+            println!("Displays     : {} active ({} Parsec virtual, max {})", d.len(), virt, parsec_vdd::VDD_MAX_DISPLAYS);
+        }
+        Err(e) => println!("Displays     : query failed ({e})"),
+    }
+    println!("Config       : {}", cfg_path.display());
+    code
+}
+
+fn print_driver_hint(status: &DeviceStatus) {
+    let hint = match status {
+        DeviceStatus::NotInstalled => {
+            "Install the Parsec Virtual Display Driver (parsec-vdd-*.exe from nomi-san/parsec-vdd releases or the Parsec app)."
+        }
+        DeviceStatus::Disabled => "Enable 'Parsec Virtual Display Adapter' in Device Manager > Display adapters.",
+        DeviceStatus::RestartRequired => "Reboot Windows to finish the driver installation.",
+        _ => "Check 'Parsec Virtual Display Adapter' in Device Manager; reinstall the driver if needed.",
+    };
+    eprintln!("hint: {hint}");
+}
+
+fn cmd_list(args: &[String]) -> u8 {
+    let mut show_all = false;
+    for a in args {
+        match a.as_str() {
+            "-a" | "--all" => show_all = true,
+            other => return usage_error(&format!("unknown option '{other}' for list")),
+        }
+    }
+    let res = if show_all { topology::all_available_displays() } else { topology::active_displays() };
+    match res {
+        Ok(list) => {
+            print_displays(&list);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: QueryDisplayConfig failed ({e})");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn print_displays(list: &[topology::DisplayInfo]) {
+    println!(
+        "{:<14} {:<8} {:<18} {:>11} {:>7} {:>13} {:>4} {:>5}  {}",
+        "SOURCE", "KIND", "MONITOR", "RESOLUTION", "HZ", "POSITION", "ROT", "DPI", "FLAGS"
+    );
+    for d in list {
+        let kind = if d.is_parsec { "virtual" } else { "physical" };
+        let name = if d.friendly_name.is_empty() { "(unknown)" } else { &d.friendly_name };
+        let src = if d.gdi_name.is_empty() { "(inactive)" } else { &d.gdi_name };
+        let dpi = d.dpi_scale.map(|s| format!("{s}%")).unwrap_or_else(|| "-".into());
+        let mut flags = Vec::new();
+        if d.primary {
+            flags.push("primary");
+        }
+        if !d.active {
+            flags.push("inactive");
+        }
+        println!(
+            "{:<14} {:<8} {:<18} {:>11} {:>7.2} {:>13} {:>4} {:>5}  {}",
+            src,
+            kind,
+            truncate(name, 18),
+            format!("{}x{}", d.width, d.height),
+            d.refresh_hz,
+            if d.active { format!("({},{})", d.x, d.y) } else { "-".into() },
+            d.rotation,
+            dpi,
+            flags.join(",")
+        );
+        if log::enabled(log::Level::Debug) && !d.device_path.is_empty() {
+            println!("{:<14} target={} path: {}", "", d.target_id, d.device_path);
+        }
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).chain(Some('~')).collect() }
+}
+
+// ---------------------------------------------------------------- profile
+
+fn cmd_profile(args: &[String], cfg_path: &PathBuf) -> u8 {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match sub {
+        "list" | "ls" => cmd_profile_list(cfg_path),
+        "show" => {
+            let Some(name) = rest.first() else {
+                return usage_error("profile show requires <NAME>");
+            };
+            cmd_profile_show(cfg_path, name)
+        }
+        "init" => {
+            let force = rest.iter().any(|a| a == "--force");
+            cmd_profile_init(cfg_path, force)
+        }
+        "save" => cmd_profile_save(cfg_path, rest),
+        "delete" | "rm" => {
+            let Some(name) = rest.first() else {
+                return usage_error("profile delete requires <NAME>");
+            };
+            cmd_profile_delete(cfg_path, name)
+        }
+        "apply" => match parse_apply(rest) {
+            Ok(opts) => cmd_profile_apply(cfg_path, opts),
+            Err(e) => usage_error(&e),
+        },
+        other => usage_error(&format!("unknown profile subcommand '{other}'")),
+    }
+}
+
+fn cmd_profile_list(cfg_path: &PathBuf) -> u8 {
+    let cfg = match profile::load_or_init(cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    println!("Config: {}", cfg_path.display());
+    println!("{:<2} {:<16} {:<11} {:>4}  {}", "", "NAME", "PHYSICAL", "VIRT", "DESCRIPTION");
+    for (name, p) in &cfg.profiles {
+        let mark = if cfg.active_profile.as_deref() == Some(name.as_str()) { "*" } else { "" };
+        let mode = match p.physical.mode {
+            profile::PhysicalMode::Keep => "keep",
+            profile::PhysicalMode::EnableAll => "enable_all",
+            profile::PhysicalMode::DisableAll => "disable_all",
+            profile::PhysicalMode::Custom => "custom",
+        };
+        println!("{:<2} {:<16} {:<11} {:>4}  {}", mark, name, mode, p.virtual_displays.len(), p.description);
+    }
+    0
+}
+
+fn cmd_profile_show(cfg_path: &PathBuf, name: &str) -> u8 {
+    let cfg = match profile::load_or_init(cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    let Some(p) = cfg.profiles.get(name) else {
+        eprintln!("error: profile '{name}' not found");
+        return exit::USAGE;
+    };
+    match serde_json::to_string_pretty(p) {
+        Ok(s) => {
+            println!("{s}");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn cmd_profile_init(cfg_path: &PathBuf, force: bool) -> u8 {
+    if cfg_path.exists() && !force {
+        println!("Config already exists at {} (use --force to overwrite)", cfg_path.display());
+        return 0;
+    }
+    let cfg = ProfileConfig::default_presets();
+    match profile::save_atomic(cfg_path, &cfg) {
+        Ok(()) => {
+            println!("Wrote {} default presets to {}", cfg.profiles.len(), cfg_path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn cmd_profile_save(cfg_path: &PathBuf, args: &[String]) -> u8 {
+    let Some(name) = args.first() else {
+        return usage_error("profile save requires <NAME>");
+    };
+    if name.starts_with('-') {
+        return usage_error("profile save requires <NAME>");
+    }
+    let mut desc = String::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--desc" | "-d" => match it.next() {
+                Some(d) => desc = d.clone(),
+                None => return usage_error("--desc needs a value"),
+            },
+            other => return usage_error(&format!("unknown option '{other}' for profile save")),
+        }
+    }
+    let displays = match topology::all_available_displays() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: QueryDisplayConfig failed ({e})");
+            return exit::RUNTIME;
+        }
+    };
+    if desc.is_empty() {
+        let act = displays.iter().filter(|d| d.active).count();
+        let virt = displays.iter().filter(|d| d.active && d.is_parsec).count();
+        desc = format!("Saved layout ({act} active, {virt} virtual)");
+    }
+    let captured = profile::capture_profile(desc, &displays);
+    if let Err(e) = captured.validate() {
+        eprintln!("error: {e}");
+        return exit::RUNTIME;
+    }
+    let mut cfg = match profile::load_or_init(cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    cfg.profiles.insert(name.clone(), captured);
+    cfg.active_profile = Some(name.clone());
+    match profile::save_atomic(cfg_path, &cfg) {
+        Ok(()) => {
+            println!("Saved profile '{name}' to {}", cfg_path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+fn cmd_profile_delete(cfg_path: &PathBuf, name: &str) -> u8 {
+    let mut cfg = match profile::load_or_init(cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    if cfg.profiles.remove(name).is_none() {
+        eprintln!("error: profile '{name}' not found");
+        return exit::USAGE;
+    }
+    if cfg.active_profile.as_deref() == Some(name) {
+        cfg.active_profile = None;
+    }
+    match profile::save_atomic(cfg_path, &cfg) {
+        Ok(()) => {
+            println!("Deleted profile '{name}'");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::RUNTIME
+        }
+    }
+}
+
+struct ApplyOpts {
+    name: String,
+    confirm_secs: Option<u32>,
+    seconds: Option<u32>,
+    ping_ms: u32,
+    restore_on_exit: bool,
+}
+
+fn parse_apply(args: &[String]) -> Result<ApplyOpts, String> {
+    let Some(name) = args.first() else {
+        return Err("profile apply requires <NAME>".into());
+    };
+    if name.starts_with('-') {
+        return Err("profile apply requires <NAME>".into());
+    }
+    let mut o = ApplyOpts {
+        name: name.clone(),
+        confirm_secs: None,
+        seconds: None,
+        ping_ms: 100,
+        restore_on_exit: true,
+    };
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--confirm" => {
+                // Optional seconds argument (default 10)
+                if i + 1 < args.len() {
+                    if let Ok(s) = args[i + 1].parse::<u32>() {
+                        o.confirm_secs = Some(s.clamp(1, 60));
+                        i += 2;
+                        continue;
+                    }
+                }
+                o.confirm_secs = Some(10);
+                i += 1;
+            }
+            "--seconds" => {
+                let v = args.get(i + 1).ok_or("--seconds needs a value")?;
+                o.seconds = Some(v.parse::<u32>().map_err(|_| "--seconds expects a positive integer")?);
+                i += 2;
+            }
+            "--ping-ms" => {
+                let v = args.get(i + 1).ok_or("--ping-ms needs a value")?;
+                o.ping_ms = v.parse::<u32>().map_err(|_| "--ping-ms expects an integer")?;
+                i += 2;
+            }
+            "--no-restore" => {
+                o.restore_on_exit = false;
+                i += 1;
+            }
+            other => return Err(format!("unknown option '{other}' for profile apply")),
+        }
+    }
+    if !(20..=500).contains(&o.ping_ms) {
+        return Err("--ping-ms must be 20..=500".into());
+    }
+    Ok(o)
+}
+
+fn cmd_profile_apply(cfg_path: &PathBuf, o: ApplyOpts) -> u8 {
+    let mut cfg = match profile::load_or_init(cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    let Some(prof) = cfg.profiles.get(&o.name).cloned() else {
+        eprintln!("error: profile '{}' not found", o.name);
+        return exit::USAGE;
+    };
+    if let Err(e) = prof.validate() {
+        eprintln!("error: {e}");
+        return exit::RUNTIME;
+    }
+
+    let pre_snapshot = match TopologySnapshot::capture() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to capture current topology snapshot: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    log_debug!("captured pre-switch snapshot ({} active displays)", pre_snapshot.active_count());
+
+    // Case 1: Pure physical profile (0 virtual displays) — no driver handle or heartbeat needed.
+    if prof.virtual_displays.is_empty() {
+        let avail = match topology::all_available_displays() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("error: QueryDisplayConfig failed ({e})");
+                return exit::RUNTIME;
+            }
+        };
+        let plan = match profile::engine::plan_layout(&prof, &avail) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return exit::RUNTIME;
+            }
+        };
+        if let Err(e) = topology::apply_layout(&plan) {
+            eprintln!("error: {e}");
+            return exit::RUNTIME;
+        }
+        log_info!("applied profile '{}' ({} display(s))", o.name, plan.len());
+        if let Ok(list) = topology::active_displays() {
+            print_displays(&list);
+        }
+        if let Some(secs) = o.confirm_secs {
+            let Some(stop) = new_event(true) else { return exit::RUNTIME };
+            if !wait_for_confirm(secs, &stop) {
+                log_warn!("not confirmed within {secs}s; reverting to previous display layout");
+                if let Err(e) = pre_snapshot.restore() {
+                    eprintln!("error: rollback failed: {e}");
+                }
+                return exit::REVERTED;
+            }
+        }
+        cfg.active_profile = Some(o.name);
+        let _ = profile::save_atomic(cfg_path, &cfg);
+        return 0;
+    }
+
+    // Case 2: Profile requires virtual displays — acquire controller lock, plug & heartbeat.
+    let _lock = match acquire_controller_lock() {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    let (Some(stop), Some(done)) = (new_event(true), new_event(true)) else {
+        eprintln!("error: CreateEvent failed ({})", last_error());
+        return exit::RUNTIME;
+    };
+    STOP_EVENT.store(stop.raw(), Ordering::Release);
+    DONE_EVENT.store(done.raw(), Ordering::Release);
+    unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) };
+
+    let code = apply_virtual_profile(&o, &prof, &pre_snapshot, &stop, cfg_path, &mut cfg);
+
+    unsafe { SetEvent(done.raw()) };
+    code
+}
+
+fn apply_virtual_profile(
+    o: &ApplyOpts,
+    prof: &profile::Profile,
+    pre_snapshot: &TopologySnapshot,
+    stop: &OwnedHandle,
+    cfg_path: &PathBuf,
+    cfg: &mut ProfileConfig,
+) -> u8 {
+    let mut session = Session::new(Box::new(ParsecVdd::new()));
+    match session.start() {
+        Ok(v) => log_info!("Parsec VDD {v} opened"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            if let DriverError::NotInstalled | DriverError::DeviceProblem(_) = e {
+                print_driver_hint(&parsec_vdd::query_adapter().status);
+            }
+            return exit::DRIVER_UNAVAILABLE;
+        }
+    }
+    let need = prof.virtual_displays.len();
+    if let Err(e) = session.set_desired(need) {
+        eprintln!("error: failed to plug {need} virtual display(s): {e}");
+        return exit::RUNTIME;
+    }
+
+    let session = Arc::new(Mutex::new(session));
+    let hb_session = session.clone();
+    let mut heartbeat = match Heartbeat::spawn(o.ping_ms, move || hb_session.lock().unwrap().tick()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: cannot start heartbeat: {e}");
+            return exit::RUNTIME;
+        }
+    };
+
+    log_info!("waiting for Windows to enumerate {need} Parsec virtual display(s)...");
+    let avail = match profile::engine::wait_for_virtual_displays(need, Duration::from_secs(10)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            cleanup_virtual_session(&mut heartbeat, &session, Some(pre_snapshot));
+            return exit::RUNTIME;
+        }
+    };
+
+    let plan = match profile::engine::plan_layout(prof, &avail) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            cleanup_virtual_session(&mut heartbeat, &session, Some(pre_snapshot));
+            return exit::RUNTIME;
+        }
+    };
+
+    if let Err(e) = topology::apply_layout(&plan) {
+        eprintln!("error: {e}");
+        cleanup_virtual_session(&mut heartbeat, &session, Some(pre_snapshot));
+        return exit::RUNTIME;
+    }
+
+    log_info!("applied profile '{}' ({} active display(s))", o.name, plan.len());
+    if let Ok(list) = topology::active_displays() {
+        print_displays(&list);
+    }
+
+    if let Some(secs) = o.confirm_secs {
+        if !wait_for_confirm(secs, stop) {
+            log_warn!("layout not confirmed within {secs}s; reverting and unplugging virtual displays");
+            cleanup_virtual_session(&mut heartbeat, &session, Some(pre_snapshot));
+            return exit::REVERTED;
+        }
+        log_info!("layout confirmed");
+    }
+
+    cfg.active_profile = Some(o.name.clone());
+    let _ = profile::save_atomic(cfg_path, cfg);
+
+    log_info!("holding profile '{}' (heartbeat every {} ms; Ctrl+C to restore & exit)", o.name, o.ping_ms);
+    let timeout = o.seconds.map(|s| s.saturating_mul(1000)).unwrap_or(INFINITE);
+    wait(stop, timeout);
+
+    let snap = if o.restore_on_exit { Some(pre_snapshot) } else { None };
+    cleanup_virtual_session(&mut heartbeat, &session, snap);
+    0
+}
+
+fn cleanup_virtual_session(heartbeat: &mut Heartbeat, session: &Arc<Mutex<Session>>, restore: Option<&TopologySnapshot>) {
+    // Restore physical display topology *before* unplugging virtual displays so that
+    // stream-only (physical off) transitions smoothly back to physical without ever hitting 0 screens.
+    if let Some(snap) = restore {
+        log_info!("restoring previous display layout...");
+        if let Err(e) = snap.restore() {
+            log_warn!("topology restore warning: {e}");
+        }
+    }
+    heartbeat.stop();
+    let mut s = session.lock().unwrap();
+    let st = s.stats();
+    log_info!("unplugging {} virtual display(s)", s.active().len());
+    s.shutdown();
+    log_info!("stopped (pings {}, failures {}, reconnects {})", st.pings, st.ping_failures, st.reconnects);
+}
+
+/// Interactive countdown confirmation for `--confirm`.
+/// Returns `true` if user presses Enter or `y`/`Y`; `false` on timeout, Esc, `n`/`N`, or Ctrl+C.
+fn wait_for_confirm(secs: u32, stop: &OwnedHandle) -> bool {
+    let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut dummy = 0u32;
+    let is_console = !stdin.is_null()
+        && stdin != INVALID_HANDLE_VALUE
+        && unsafe { GetNumberOfConsoleInputEvents(stdin, &mut dummy) != 0 };
+
+    if is_console {
+        unsafe { FlushConsoleInputBuffer(stdin) };
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(secs as u64);
+    let mut last_shown = u32::MAX;
+    loop {
+        if !wait(stop, 0) {
+            eprintln!();
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            eprintln!("\rConfirmation timed out.                                         ");
+            return false;
+        }
+        let rem = (deadline - now).as_secs() as u32 + 1;
+        if rem != last_shown {
+            last_shown = rem;
+            eprint!("\rKeep this display layout? Press [Enter/y] to confirm, [Esc/n] to revert ({rem}s)... ");
+            let _ = std::io::stderr().flush();
+        }
+        if is_console {
+            let mut count = 0u32;
+            if unsafe { GetNumberOfConsoleInputEvents(stdin, &mut count) != 0 } && count > 0 {
+                let mut rec: INPUT_RECORD = unsafe { mem::zeroed() };
+                let mut read = 0u32;
+                if unsafe { ReadConsoleInputW(stdin, &mut rec, 1, &mut read) != 0 } && read == 1 {
+                    if rec.EventType as u32 == KEY_EVENT {
+                        let ke = unsafe { rec.Event.KeyEvent };
+                        if ke.bKeyDown != 0 {
+                            let ch = unsafe { ke.uChar.UnicodeChar };
+                            match ch {
+                                0x0D | 0x0A | 0x79 | 0x59 => {
+                                    // Enter, y, Y
+                                    eprintln!();
+                                    return true;
+                                }
+                                0x1B | 0x6E | 0x4E => {
+                                    // Esc, n, N
+                                    eprintln!();
+                                    return false;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------- hold
+
+struct HoldOpts {
+    count: usize,
+    ping_ms: u32,
+    seconds: Option<u32>,
+}
+
+fn parse_hold(args: &[String]) -> Result<HoldOpts, String> {
+    let mut o = HoldOpts { count: 1, ping_ms: 100, seconds: None };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| -> Result<u32, String> {
+            it.next()
+                .ok_or(format!("{name} needs a value"))?
+                .parse::<u32>()
+                .map_err(|_| format!("{name} expects a positive integer"))
+        };
+        match a.as_str() {
+            "-n" | "--count" => o.count = val("--count")? as usize,
+            "--ping-ms" => o.ping_ms = val("--ping-ms")?,
+            "--seconds" => o.seconds = Some(val("--seconds")?),
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    if o.count == 0 || o.count > parsec_vdd::VDD_MAX_DISPLAYS {
+        return Err(format!("--count must be 1..={}", parsec_vdd::VDD_MAX_DISPLAYS));
+    }
+    if !(20..=500).contains(&o.ping_ms) {
+        return Err("--ping-ms must be 20..=500".into());
+    }
+    Ok(o)
+}
+
+/// Process-wide single controller lock (only one process may own the driver watchdog).
+fn acquire_controller_lock() -> Result<OwnedHandle, u8> {
+    let name = wide(CONTROLLER_MUTEX);
+    let h = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+    let err = last_error();
+    let Some(h) = OwnedHandle::from_raw(h) else {
+        eprintln!("error: cannot create controller mutex ({err})");
+        return Err(exit::RUNTIME);
+    };
+    if err == ERROR_ALREADY_EXISTS {
+        eprintln!("error: another vdisplay-lite controller is already running");
+        return Err(exit::BUSY);
+    }
+    Ok(h)
+}
+
+static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static DONE_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+unsafe extern "system" fn console_ctrl_handler(ctrl: u32) -> i32 {
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    let stop = STOP_EVENT.load(Ordering::Acquire);
+    if stop.is_null() {
+        return 0;
+    }
+    unsafe { SetEvent(stop) };
+    if matches!(ctrl, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
+        let done = DONE_EVENT.load(Ordering::Acquire);
+        if !done.is_null() {
+            unsafe { WaitForSingleObject(done, 4500) };
+        }
+    }
+    1
+}
+
+fn cmd_hold(o: HoldOpts) -> u8 {
+    let _lock = match acquire_controller_lock() {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    let (Some(stop), Some(done)) = (new_event(true), new_event(true)) else {
+        eprintln!("error: CreateEvent failed ({})", last_error());
+        return exit::RUNTIME;
+    };
+    STOP_EVENT.store(stop.raw(), Ordering::Release);
+    DONE_EVENT.store(done.raw(), Ordering::Release);
+    unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) };
+
+    let code = hold_inner(&o, &stop);
+
+    unsafe { SetEvent(done.raw()) };
+    code
+}
+
+fn hold_inner(o: &HoldOpts, stop: &OwnedHandle) -> u8 {
+    let mut session = Session::new(Box::new(ParsecVdd::new()));
+    match session.start() {
+        Ok(v) => log_info!("Parsec VDD {v} opened"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            if let DriverError::NotInstalled | DriverError::DeviceProblem(_) = e {
+                print_driver_hint(&parsec_vdd::query_adapter().status);
+            }
+            return exit::DRIVER_UNAVAILABLE;
+        }
+    }
+    if let Err(e) = session.set_desired(o.count) {
+        eprintln!("error: failed to plug virtual display: {e}");
+        return exit::RUNTIME;
+    }
+
+    let session = Arc::new(Mutex::new(session));
+    let hb_session = session.clone();
+    let mut heartbeat = match Heartbeat::spawn(o.ping_ms, move || hb_session.lock().unwrap().tick()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: cannot start heartbeat: {e}");
+            return exit::RUNTIME;
+        }
+    };
+    log_info!("heartbeat every {} ms; press Ctrl+C to unplug and exit", o.ping_ms);
+
+    if wait(stop, 2000) {
+        if let Ok(list) = topology::active_displays() {
+            print_displays(&list);
+        }
+        let timeout = o.seconds.map(|s| s.saturating_mul(1000).saturating_sub(2000)).unwrap_or(INFINITE);
+        wait(stop, timeout);
+    }
+
+    heartbeat.stop();
+    let mut s = session.lock().unwrap();
+    let st = s.stats();
+    log_info!("unplugging {} virtual display(s)", s.active().len());
+    s.shutdown();
+    log_info!("stopped (pings {}, failures {}, reconnects {})", st.pings, st.ping_failures, st.reconnects);
+    0
+}
+
+/// Wait on `ev` for `ms`; returns true on timeout (i.e. keep going), false when signaled.
+fn wait(ev: &OwnedHandle, ms: u32) -> bool {
+    unsafe { WaitForSingleObject(ev.raw(), ms) != WAIT_OBJECT_0 }
+}
